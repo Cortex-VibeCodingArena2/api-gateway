@@ -80,9 +80,11 @@ export class GoogleApi {
     if (!response.ok && response.status !== 400) throw new GoogleApiError(response.status, 'revoke_failed');
   }
 
-  private async request(url: string, accessToken: string) {
+  private async request(url: string, accessToken: string, accept: string | undefined) {
+    const headers: Record<string, string> = { authorization: `Bearer ${accessToken}` };
+    if (accept) headers.accept = accept;
     const response = await fetch(url, {
-      headers: { authorization: `Bearer ${accessToken}`, accept: 'application/json' },
+      headers,
       redirect: 'error',
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
@@ -98,12 +100,12 @@ export class GoogleApi {
   }
 
   async json<T>(url: string, accessToken: string): Promise<T> {
-    return await (await this.request(url, accessToken)).json() as T;
+    return await (await this.request(url, accessToken, 'application/json')).json() as T;
   }
 
   /** Reads at most `maxBytes` of a text body. */
   async text(url: string, accessToken: string, maxBytes = 512 * 1024): Promise<string> {
-    const response = await this.request(url, accessToken);
+    const response = await this.request(url, accessToken, undefined);
     const reader = response.body?.getReader();
     if (!reader) return '';
     const chunks: Uint8Array[] = [];
