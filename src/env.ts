@@ -12,6 +12,7 @@ const internalOrigin = z.url({ protocol: /^https?$/ }).transform((value) => new 
 );
 
 export const gatewayEnv = z.object({
+  HOST: z.enum(['0.0.0.0', '127.0.0.1']).default('0.0.0.0'),
   PORT: z.coerce.number().int().min(1).max(65535).default(8080),
   AUTH_SERVICE_URL: internalOrigin,
   INTEGRATION_SERVICE_URL: internalOrigin.optional(),

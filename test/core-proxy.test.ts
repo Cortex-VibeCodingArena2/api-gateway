@@ -70,13 +70,27 @@ test('core routes require JWT, inject verified x-user-id/role/email, strip forge
   });
   assert.equal(insightsRes.status, 200);
 
-  assert.equal(seen.length, 2);
+  const alertsRes = await fetch(`${gwUrl}/alerts`, {
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  assert.equal(alertsRes.status, 200);
+
+  const procRes = await fetch(`${gwUrl}/processes/draft`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ topic: 'Achats' }),
+  });
+  assert.equal(procRes.status, 200);
+
+  assert.equal(seen.length, 4);
   assert.equal(seen[0]!.path, '/chat');
   assert.equal(seen[0]!.headers.get('x-user-id'), 'claire');
   assert.equal(seen[0]!.headers.get('x-user-role'), 'finance');
   assert.equal(seen[0]!.headers.get('x-user-email'), 'claire@cortex-demo.fr');
   assert.equal(seen[1]!.path, '/insights/bus-factor');
   assert.equal(seen[1]!.headers.get('x-user-role'), 'finance');
+  assert.equal(seen[2]!.path, '/alerts');
+  assert.equal(seen[3]!.path, '/processes/draft');
 });
 
 test('core routes return 503 when CORE_SERVICE_URL is unset', async (t) => {

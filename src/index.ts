@@ -5,7 +5,7 @@ import { gatewayEnv } from './env.js';
 const env = gatewayEnv.parse(process.env);
 let draining = false;
 const app = createApp(env, () => draining);
-const server = serve({ fetch: app.fetch, hostname: '0.0.0.0', port: env.PORT });
+const server = serve({ fetch: app.fetch, hostname: env.HOST, port: env.PORT });
 console.info(`api-gateway listening on :${env.PORT}`);
 
 function shutdown() {
