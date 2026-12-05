@@ -1,0 +1,6 @@
+ignored:
+  - DL3008  # apt-get package versions pinned via base image / lockfiles
+  - DL3018  # apk package versions in Alpine base images
+trustedRegistries:
+  - docker.io
+  - ghcr.io

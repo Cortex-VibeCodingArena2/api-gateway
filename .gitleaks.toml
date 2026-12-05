@@ -1,0 +1,13 @@
+title = "Cortex API Gateway Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore example env templates, Bruno environment placeholders, and CI test fixtures"
+paths = [
+  '''^\.env\.example$''',
+  '''^bruno/environments/''',
+  '''^test/''',
+  '''^scripts/ci/tests/''',
+]
