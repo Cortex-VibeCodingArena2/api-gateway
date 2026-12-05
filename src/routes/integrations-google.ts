@@ -56,7 +56,20 @@ export function googleRoutes({ store, google, frontendUrl, secureCookies, requir
   const app = new Hono<IdentityEnv>();
   const cookieName = secureCookies ? '__Secure-cortex_google_oauth' : 'cortex_google_oauth';
   const cookiePath = '/api/integrations/google/callback';
-  const syncing = new Set<string>();
+  const activeSyncs = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  const connectionWrites = new Map<string, Promise<void>>();
+  const activeDisconnects = new Map<string, Promise<unknown>>();
+
+  // Register each write before yielding so reconnects and disconnects cannot overtake one another.
+  function queueConnectionWrite<T>(userId: string, write: () => Promise<T>): Promise<T> {
+    const result = (connectionWrites.get(userId) ?? Promise.resolve()).then(write);
+    const done = result.then(() => undefined, () => undefined);
+    connectionWrites.set(userId, done);
+    void done.then(() => {
+      if (connectionWrites.get(userId) === done) connectionWrites.delete(userId);
+    });
+    return result;
+  }
   const back = (status: 'connected' | 'error', reason?: string) => {
     const target = new URL('/integrations', frontendUrl);
     target.searchParams.set('provider', GOOGLE_PROVIDER);
@@ -74,7 +87,7 @@ export function googleRoutes({ store, google, frontendUrl, secureCookies, requir
     const userId = c.get('userId');
 
     if (google.mode === 'mock') {
-      await store.upsertConnection(google.mockConnection(userId, body.data.sources));
+      await queueConnectionWrite(userId, () => store.upsertConnection(google.mockConnection(userId, body.data.sources)));
       return c.json({ mode: 'mock', connected: true, url: back('connected') });
     }
 
@@ -116,7 +129,7 @@ export function googleRoutes({ store, google, frontendUrl, secureCookies, requir
 
     try {
       const connection = await google.completeAuthorization(pending.userId, code, pending.codeVerifier);
-      await store.upsertConnection(connection);
+      await queueConnectionWrite(pending.userId, () => store.upsertConnection(connection));
       return c.redirect(back('connected'), 302);
     } catch (failure) {
       const reason = failure instanceof GoogleApiError && failure.reason === 'missing_refresh_token'
@@ -129,40 +142,61 @@ export function googleRoutes({ store, google, frontendUrl, secureCookies, requir
     const body = syncBody.safeParse(await jsonBody(c));
     if (!body.success) return c.json({ error: 'invalid_request' }, 400);
     const userId = c.get('userId');
-    const connection = await store.getConnection(userId, GOOGLE_PROVIDER);
-    if (!connection) return c.json({ error: 'not_connected' }, 409);
-    if (syncing.has(userId)) return c.json({ error: 'sync_in_progress' }, 409);
+    if (activeDisconnects.has(userId)) return c.json({ error: 'not_connected' }, 409);
+    if (activeSyncs.has(userId)) return c.json({ error: 'sync_in_progress' }, 409);
 
-    syncing.add(userId);
+    const controller = new AbortController();
+    let finish!: () => void;
+    const done = new Promise<void>((resolve) => { finish = resolve; });
+    activeSyncs.set(userId, { controller, done });
+
     try {
-      const result = await google.sync(connection, body.data);
+      const connection = await store.getConnection(userId, GOOGLE_PROVIDER);
+      if (!connection) return c.json({ error: 'not_connected' }, 409);
+      const result = await google.sync(connection, body.data, controller.signal);
+      if (controller.signal.aborted || activeDisconnects.has(userId)) return c.json({ error: 'not_connected' }, 409);
       const stored = await store.upsertEvents(result.events);
       const syncedAt = now();
       await store.markSynced(userId, GOOGLE_PROVIDER, syncedAt);
       return c.json({ synced: stored, counts: result.counts, errors: result.errors, lastSyncAt: syncedAt.toISOString() });
     } catch (failure) {
+      if (controller.signal.aborted) return c.json({ error: 'not_connected' }, 409);
       if (failure instanceof ReauthorizationRequiredError) return c.json({ error: 'reauthorization_required' }, 409);
       throw failure;
     } finally {
-      syncing.delete(userId);
+      activeSyncs.delete(userId);
+      finish();
     }
   });
 
   /** Revokes the Google grant and erases every imported item (GDPR right to erasure). */
   app.post('/disconnect', requireAuth, async (c) => {
     const userId = c.get('userId');
-    const connection = await store.getConnection(userId, GOOGLE_PROVIDER);
-    let revoked = true;
-    if (connection) {
-      try {
-        await google.revoke(connection);
-      } catch {
-        revoked = false;
+    const disconnect = queueConnectionWrite(userId, async () => {
+      const active = activeSyncs.get(userId);
+      if (active) {
+        active.controller.abort();
+        await active.done;
       }
-      await store.deleteConnection(userId, GOOGLE_PROVIDER);
+      const connection = await store.getConnection(userId, GOOGLE_PROVIDER);
+      let revoked = true;
+      if (connection) {
+        try {
+          await google.revoke(connection);
+        } catch {
+          revoked = false;
+        }
+        await store.deleteConnection(userId, GOOGLE_PROVIDER);
+      }
+      const deletedEvents = await store.deleteEvents(userId, GOOGLE_PROVIDER);
+      return { connected: false, revoked, deletedEvents };
+    });
+    activeDisconnects.set(userId, disconnect);
+    try {
+      return c.json(await disconnect);
+    } finally {
+      if (activeDisconnects.get(userId) === disconnect) activeDisconnects.delete(userId);
     }
-    const deletedEvents = await store.deleteEvents(userId, GOOGLE_PROVIDER);
-    return c.json({ connected: false, revoked, deletedEvents });
   });
 
   return app;

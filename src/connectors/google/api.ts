@@ -32,11 +32,16 @@ export class GoogleApiError extends Error {
 
 const TIMEOUT_MS = 10_000;
 
+function requestSignal(signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(TIMEOUT_MS);
+  return signal ? AbortSignal.any([timeout, signal]) : timeout;
+}
+
 /** Thin fetch wrapper: no SDK, explicit endpoints, bounded timeouts, error bodies never leaked. */
 export class GoogleApi {
   constructor(readonly endpoints: GoogleEndpoints, readonly credentials: GoogleCredentials) {}
 
-  private async token(body: Record<string, string>): Promise<TokenResponse> {
+  private async token(body: Record<string, string>, signal?: AbortSignal): Promise<TokenResponse> {
     const response = await fetch(this.endpoints.token, {
       method: 'POST',
       headers: { 'content-type': 'application/x-www-form-urlencoded' },
@@ -45,7 +50,7 @@ export class GoogleApi {
         client_secret: this.credentials.clientSecret,
         ...body,
       }),
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: requestSignal(signal),
     });
     const json = await response.json().catch(() => ({})) as Partial<TokenResponse> & { error?: string };
     if (json.error === 'invalid_grant') throw new ReauthorizationRequiredError();
@@ -64,8 +69,8 @@ export class GoogleApi {
     });
   }
 
-  refresh(refreshToken: string) {
-    return this.token({ grant_type: 'refresh_token', refresh_token: refreshToken });
+  refresh(refreshToken: string, signal?: AbortSignal) {
+    return this.token({ grant_type: 'refresh_token', refresh_token: refreshToken }, signal);
   }
 
   async revoke(token: string) {
@@ -80,13 +85,13 @@ export class GoogleApi {
     if (!response.ok && response.status !== 400) throw new GoogleApiError(response.status, 'revoke_failed');
   }
 
-  private async request(url: string, accessToken: string, accept: string | undefined) {
+  private async request(url: string, accessToken: string, accept: string | undefined, signal?: AbortSignal) {
     const headers: Record<string, string> = { authorization: `Bearer ${accessToken}` };
     if (accept) headers.accept = accept;
     const response = await fetch(url, {
       headers,
       redirect: 'error',
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+      signal: requestSignal(signal),
     });
     if (response.status === 401) {
       await response.body?.cancel();
@@ -99,13 +104,13 @@ export class GoogleApi {
     return response;
   }
 
-  async json<T>(url: string, accessToken: string): Promise<T> {
-    return await (await this.request(url, accessToken, 'application/json')).json() as T;
+  async json<T>(url: string, accessToken: string, signal?: AbortSignal): Promise<T> {
+    return await (await this.request(url, accessToken, 'application/json', signal)).json() as T;
   }
 
   /** Reads at most `maxBytes` of a text body. */
-  async text(url: string, accessToken: string, maxBytes = 512 * 1024): Promise<string> {
-    const response = await this.request(url, accessToken, undefined);
+  async text(url: string, accessToken: string, maxBytes = 512 * 1024, signal?: AbortSignal): Promise<string> {
+    const response = await this.request(url, accessToken, undefined, signal);
     const reader = response.body?.getReader();
     if (!reader) return '';
     const chunks: Uint8Array[] = [];

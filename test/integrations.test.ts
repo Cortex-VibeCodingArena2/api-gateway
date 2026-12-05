@@ -2,16 +2,20 @@ import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
 import { serve } from '@hono/node-server';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../src/app.js';
 import { canonicalEvent } from '../src/canonical.js';
-import { googleEndpoints, type GoogleEndpoints } from '../src/connectors/google/api.js';
+import { GoogleApi, googleEndpoints, type GoogleEndpoints } from '../src/connectors/google/api.js';
 import { calendarToDraft } from '../src/connectors/google/calendar.js';
+import { GoogleConnector } from '../src/connectors/google/connector.js';
+import { driveToDraft, fetchDrive } from '../src/connectors/google/drive.js';
 import { gmailToDraft } from '../src/connectors/google/gmail.js';
 import { createConnectors } from '../src/connectors/registry.js';
 import { decryptSecret, encryptSecret } from '../src/crypto.js';
 import { gatewayEnv } from '../src/env.js';
+import { googleRoutes } from '../src/routes/integrations-google.js';
 import { MemoryStore } from '../src/store/memory.js';
 import { htmlToText } from '../src/util.js';
 
@@ -33,6 +37,8 @@ const b64 = (s: string) => Buffer.from(s).toString('base64url');
 
 /** Fake Google: OAuth (with PKCE check), userinfo, Gmail, Drive, Calendar, revoke. */
 function fakeGoogle(hooks: {
+  onGmailList?: () => Promise<void> | void;
+  onRevoke?: () => Promise<void> | void;
   rejectAccessToken?: (token: string) => boolean;
   rejectRefresh?: boolean;
   includeCalendarScope?: boolean;
@@ -58,6 +64,7 @@ function fakeGoogle(hooks: {
         : json({ error: 'invalid_grant' }, 400);
     }
     if (u.pathname === '/revoke') {
+      await hooks.onRevoke?.();
       seen.revoked.push(new URLSearchParams(await request.text()).get('token') ?? '');
       return new Response(null);
     }
@@ -65,7 +72,10 @@ function fakeGoogle(hooks: {
     const bearer = authHeader.replace(/^Bearer /, '');
     if (!/^access-[12]$/.test(bearer) || hooks.rejectAccessToken?.(bearer)) return json({ error: {} }, 401);
     if (u.pathname === '/userinfo') return json({ sub: 'g-123', email: 'Alice@Example.com', email_verified: true });
-    if (u.pathname === '/gmail/users/me/messages') return json({ messages: [{ id: 'm1' }, { id: 'm-deleted' }] });
+    if (u.pathname === '/gmail/users/me/messages') {
+      await hooks.onGmailList?.();
+      return json({ messages: [{ id: 'm1' }, { id: 'm-deleted' }] });
+    }
     if (u.pathname === '/gmail/users/me/messages/m-deleted') return json({ error: { status: 'NOT_FOUND' } }, 404);
     if (u.pathname === '/gmail/users/me/messages/m1') {
       return json({
@@ -330,4 +340,160 @@ test('live sync refreshes invalidated cached access tokens, handles calendar, an
   const failedSync = await callRevoked('/api/integrations/google/sync', 'bob', { method: 'POST', body: '{}' });
   assert.equal(failedSync.status, 409);
   assert.deepEqual(await failedSync.json(), { error: 'reauthorization_required' });
+});
+
+test('disconnect aborts and waits for in-flight sync so no events remain after GDPR erasure', async (t) => {
+  let enteredSync!: () => void;
+  const inSync = new Promise<void>((resolve) => { enteredSync = resolve; });
+  let releaseSync!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseSync = resolve; });
+
+  const { call, store, google } = await setup(t, 'live', {
+    onGmailList: async () => {
+      enteredSync();
+      await gate;
+    },
+  });
+
+  const c = await call('/api/integrations/google/connect', 'alice', { method: 'POST' });
+  const u = new URL((await c.json() as { url: string }).url);
+  google.seen.challenge = u.searchParams.get('code_challenge')!;
+  const ck = c.headers.getSetCookie()[0]!.split(';')[0]!;
+  await call(`/api/integrations/google/callback?state=${u.searchParams.get('state')}&code=good-code`, null, { headers: { cookie: ck } });
+
+  const syncPromise = call('/api/integrations/google/sync', 'alice', { method: 'POST', body: JSON.stringify({ sources: ['gmail'] }) });
+  await inSync;
+
+  // Concurrent sync is rejected with 409 sync_in_progress.
+  const dup = await call('/api/integrations/google/sync', 'alice', { method: 'POST', body: '{}' });
+  assert.equal(dup.status, 409);
+  assert.deepEqual(await dup.json(), { error: 'sync_in_progress' });
+
+  // Disconnect runs while sync is mid-flight; releaseSync is NOT called yet, AbortController cancels fetch immediately.
+  const disconnectPromise = call('/api/integrations/google/disconnect', 'alice', { method: 'POST' });
+  const [syncRes, discRes] = await Promise.all([syncPromise, disconnectPromise]);
+  releaseSync();
+  assert.equal(syncRes.status, 409);
+  assert.equal(discRes.status, 200);
+  assert.equal(await store.getConnection('alice', 'google'), null);
+  assert.deepEqual(await store.listEvents('alice', { limit: 10 }), []);
+});
+
+test('sync starting during in-flight disconnect is rejected with 409 not_connected', async (t) => {
+  let enteredRevoke!: () => void;
+  const inRevoke = new Promise<void>((resolve) => { enteredRevoke = resolve; });
+  let releaseRevoke!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseRevoke = resolve; });
+
+  const { call, store, google } = await setup(t, 'live', {
+    onRevoke: async () => {
+      enteredRevoke();
+      await gate;
+    },
+  });
+
+  const c = await call('/api/integrations/google/connect', 'alice', { method: 'POST' });
+  const u = new URL((await c.json() as { url: string }).url);
+  google.seen.challenge = u.searchParams.get('code_challenge')!;
+  const ck = c.headers.getSetCookie()[0]!.split(';')[0]!;
+  await call(`/api/integrations/google/callback?state=${u.searchParams.get('state')}&code=good-code`, null, { headers: { cookie: ck } });
+
+  const disconnectPromise = call('/api/integrations/google/disconnect', 'alice', { method: 'POST' });
+  await inRevoke;
+
+  const blockedSync = await call('/api/integrations/google/sync', 'alice', { method: 'POST', body: '{}' });
+  assert.equal(blockedSync.status, 409);
+  assert.deepEqual(await blockedSync.json(), { error: 'not_connected' });
+
+  releaseRevoke();
+  const discRes = await disconnectPromise;
+  assert.equal(discRes.status, 200);
+  assert.equal(await store.getConnection('alice', 'google'), null);
+  assert.deepEqual(await store.listEvents('alice', { limit: 10 }), []);
+});
+
+test('queued disconnects keep sync blocked and serialize connection writes', async (t) => {
+  const store = new MemoryStore();
+  const now = () => new Date();
+  const google = new GoogleConnector({ mode: 'mock', now });
+  const app = googleRoutes({ store, google, frontendUrl: frontend, secureCookies: false, now, requireAuth: async (c, next) => {
+    c.set('userId', 'alice');
+    await next();
+  } });
+  const post = async (path: string) => app.request(path, { method: 'POST' });
+  assert.equal((await post('/connect')).status, 200);
+
+  const gate = () => {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    return { promise, resolve };
+  };
+  const first = gate();
+  const second = gate();
+  const enteredFirst = gate();
+  const enteredSecond = gate();
+  const deleteEvents = store.deleteEvents.bind(store);
+  let deletions = 0;
+  t.mock.method(store, 'deleteEvents', async (...args: Parameters<typeof deleteEvents>) => {
+    if (++deletions === 1) {
+      enteredFirst.resolve();
+      await first.promise;
+    } else {
+      enteredSecond.resolve();
+      await second.promise;
+    }
+    return deleteEvents(...args);
+  });
+
+  const pending = [post('/disconnect')];
+  try {
+    await enteredFirst.promise;
+    pending.push(post('/disconnect'), post('/disconnect'));
+    await setImmediate();
+    first.resolve();
+    await enteredSecond.promise;
+    await setImmediate();
+    assert.equal(deletions, 2, 'the third disconnect must wait for the second');
+
+    let reconnected = false;
+    pending.push(post('/connect').then((response) => { reconnected = true; return response; }));
+    const sync = await post('/sync');
+    assert.equal(sync.status, 409);
+    assert.deepEqual(await sync.json(), { error: 'not_connected' });
+    assert.equal(reconnected, false);
+  } finally {
+    first.resolve();
+    second.resolve();
+    await Promise.all(pending);
+  }
+  assert.deepEqual((await Promise.all(pending)).map(({ status }) => status), [200, 200, 200, 200]);
+  assert.equal(deletions, 3);
+  assert.ok(await store.getConnection('alice', 'google'));
+});
+
+test('drive ignores prototype-key mimeTypes in both classification and export selection', async (t) => {
+  const draft = driveToDraft({
+    id: 'proto-1',
+    name: 'Odd File',
+    mimeType: 'toString',
+    modifiedTime: '2026-12-05T10:00:00Z',
+  }, null);
+  assert.equal(draft.contentType, 'file');
+
+  let exportCalled = false;
+  const driveUrl = await listen(t, (req) => {
+    const pathname = new URL(req.url).pathname;
+    if (pathname.endsWith('/export')) exportCalled = true;
+    if (pathname === '/files') {
+      return Response.json({
+        files: [{ id: 'proto-1', name: 'Odd File', mimeType: 'toString', modifiedTime: '2026-12-05T10:00:00Z' }],
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const api = new GoogleApi({ ...googleEndpoints, drive: driveUrl }, { clientId: 'c', clientSecret: 's', redirectUri: 'http://localhost:8080/cb' });
+  const drafts = await fetchDrive(api, 'tok', 7, 10, new Date('2026-12-05T10:00:00Z'));
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0]?.contentType, 'file');
+  assert.equal(exportCalled, false);
 });
