@@ -36,7 +36,7 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Authorization', 'Content-Type'],
   });
-  for (const pattern of ['/api/*', '/chat', '/challenge', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*']) {
+  for (const pattern of ['/api/*', '/chat', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*', '/org']) {
     app.use(pattern, async (c, next) => {
       await next();
       c.header('Cache-Control', 'no-store');
@@ -74,36 +74,53 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     c.json({ id: c.get('identityHeaders').get('x-user-id') }),
   );
 
-  app.use('/api/integrations/*', bodyLimit({
+  const preferencesPath = '/api/integrations/relevance/preferences';
+  const integrationLimit = bodyLimit({
     maxSize: 16 * 1024,
     onError: (c) => c.json({ error: 'request_too_large' }, 413),
-  }), async (c, next) => {
+  });
+  const preferencesLimit = bodyLimit({
+    maxSize: 128 * 1024,
+    onError: (c) => c.json({ error: 'request_too_large' }, 413),
+  });
+  app.use('/api/integrations/*', (c, next) => {
     if (c.req.method === 'GET' && c.req.path === '/api/integrations/google/callback') return next();
     return auth(c, next);
-  });
-  app.on(['GET', 'POST'], '/api/integrations/*', (c) => {
+  }, (c, next) => (c.req.method === 'PUT' && c.req.path === preferencesPath
+    ? preferencesLimit : integrationLimit)(c, next));
+  const forwardIntegration = (c: Context<IdentityEnv>) => {
     if (!integrationProxy) return c.json({ error: 'integration_service_unavailable' }, 503);
     return integrationProxy(c.req.raw, peerAddress(c));
-  });
+  };
+  app.on(['GET', 'POST'], '/api/integrations/*', forwardIntegration);
+  app.put(preferencesPath, forwardIntegration);
 
   const coreLimit = bodyLimit({
     maxSize: 256 * 1024,
     onError: (c) => c.json({ error: 'request_too_large' }, 413),
   });
-  for (const path of ['/chat', '/challenge', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*']) {
-    app.use(path, coreLimit, auth);
+  // Dépôt d'un document pour un brouillon de processus : 5 Mo côté core, plus l'enveloppe multipart.
+  // Vérifiée après l'authentification, pour ne pas lire de gros corps anonymes.
+  const PROCESS_UPLOAD_PATH = '/processes/draft/upload';
+  const uploadLimit = bodyLimit({
+    maxSize: 5 * 1024 * 1024 + 64 * 1024,
+    onError: (c) => c.json({ error: 'request_too_large' }, 413),
+  });
+  for (const path of ['/chat', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*', '/org']) {
+    app.use(path, (c, next) => (c.req.path === PROCESS_UPLOAD_PATH ? next() : coreLimit(c, next)), auth);
   }
+  app.use(PROCESS_UPLOAD_PATH, uploadLimit);
   const forwardCore = (c: Context<IdentityEnv>) => {
     if (!coreProxy) return c.json({ error: 'core_service_unavailable' }, 503);
     return coreProxy(c.req.raw, peerAddress(c), c.get('identityHeaders'));
   };
   app.post('/chat', forwardCore);
-  app.post('/challenge', forwardCore);
   app.on(['GET', 'POST'], '/insights/*', forwardCore);
   app.on(['GET', 'POST', 'PUT', 'DELETE'], '/processes', forwardCore);
   app.on(['GET', 'POST', 'PUT', 'DELETE'], '/processes/*', forwardCore);
   app.on(['GET', 'POST', 'PATCH'], '/alerts', forwardCore);
   app.on(['GET', 'POST', 'PATCH'], '/alerts/*', forwardCore);
+  app.on(['GET'], '/org', forwardCore);
 
   app.onError((_error, c) => {
     console.error('Gateway request failed');

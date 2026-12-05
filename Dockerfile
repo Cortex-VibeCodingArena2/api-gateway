@@ -11,6 +11,8 @@ CMD ["node", "--import", "tsx", "--watch", "src/index.ts"]
 
 FROM development AS build
 USER root
+RUN mkdir dist && chown node:node dist
+USER node
 RUN npm run build
 
 FROM base AS production

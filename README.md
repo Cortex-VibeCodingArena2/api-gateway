@@ -34,8 +34,10 @@ npm run typecheck
 | GET/POST | `/api/integrations/*` | JWT | integration-service | Body ≤16 Ko, timeout 60 s |
 | GET | `/api/integrations/google/callback` | Non (state OAuth) | integration-service | Callback Google sans JWT |
 | POST | `/chat` | JWT | core-service | SSE, body ≤256 Ko, timeout 120 s |
-| POST | `/challenge` | JWT | core-service | Audit Challenger, body ≤256 Ko |
 | GET/POST | `/insights/*` | JWT | core-service | treasury, bus-factor, costs, compliance, deduplicate (POST) |
+| GET/POST/PUT/DELETE | `/processes`, `/processes/*` | JWT | core-service | Body ≤256 Ko, timeout 120 s |
+| POST | `/processes/draft/upload` | JWT | core-service | Dépôt de document en multipart, body ≤5 Mo (+64 Ko d'enveloppe), vérifié après le JWT |
+| GET/POST/PATCH | `/alerts`, `/alerts/*` ; GET `/org` | JWT | core-service | Body ≤256 Ko |
 
 ## Identité transmise
 
