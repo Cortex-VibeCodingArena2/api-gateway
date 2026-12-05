@@ -90,9 +90,17 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     maxSize: 256 * 1024,
     onError: (c) => c.json({ error: 'request_too_large' }, 413),
   });
+  // Dépôt d'un document pour un brouillon de processus : 5 Mo côté core, plus l'enveloppe multipart.
+  // Vérifiée après l'authentification, pour ne pas lire de gros corps anonymes.
+  const PROCESS_UPLOAD_PATH = '/processes/draft/upload';
+  const uploadLimit = bodyLimit({
+    maxSize: 5 * 1024 * 1024 + 64 * 1024,
+    onError: (c) => c.json({ error: 'request_too_large' }, 413),
+  });
   for (const path of ['/chat', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*', '/org']) {
-    app.use(path, coreLimit, auth);
+    app.use(path, (c, next) => (c.req.path === PROCESS_UPLOAD_PATH ? next() : coreLimit(c, next)), auth);
   }
+  app.use(PROCESS_UPLOAD_PATH, uploadLimit);
   const forwardCore = (c: Context<IdentityEnv>) => {
     if (!coreProxy) return c.json({ error: 'core_service_unavailable' }, 503);
     return coreProxy(c.req.raw, peerAddress(c), c.get('identityHeaders'));

@@ -306,3 +306,56 @@ test('POST /challenge returns 404 and never calls upstream', async (t) => {
 
   assert.equal(upstreamCalls, 0);
 });
+
+test('le dépôt de document pour un processus accepte 5 Mo en multipart, les autres routes core restent à 256 Ko', async (t) => {
+  const signing = await generateKeyPair('EdDSA');
+  const jwk = { ...await exportJWK(signing.publicKey), alg: 'EdDSA', kid: 'k' };
+  const authUrl = await listen(t, () => Response.json({ keys: [jwk] }));
+  const seen: Array<{ path: string; contentType: string | null; size: number }> = [];
+  const coreUrl = await listen(t, async (request) => {
+    const body = await request.arrayBuffer();
+    seen.push({ path: new URL(request.url).pathname, contentType: request.headers.get('content-type'), size: body.byteLength });
+    return Response.json({ ok: true }, { status: 201 });
+  });
+
+  const env = gatewayEnv.parse({
+    AUTH_SERVICE_URL: authUrl,
+    CORE_SERVICE_URL: coreUrl,
+    BETTER_AUTH_URL: issuer,
+    FRONTEND_URL: frontend,
+  });
+  const gwUrl = await listen(t, createApp(env).fetch);
+  const jwt = await new SignJWT({ email: 'alexandre@cortex-demo.fr', role: 'direction' })
+    .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
+    .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('alexandre')
+    .sign(signing.privateKey);
+
+  const upload = (bytes: number) => {
+    const form = new FormData();
+    form.append('file', new Blob([new Uint8Array(bytes).fill(65)], { type: 'application/pdf' }), 'procedure.pdf');
+    form.append('topic', 'Achats');
+    return fetch(`${gwUrl}/processes/draft/upload`, { method: 'POST', headers: { authorization: `Bearer ${jwt}` }, body: form });
+  };
+
+  // Sans jeton, refus avant toute lecture du corps.
+  assert.equal((await fetch(`${gwUrl}/processes/draft/upload`, { method: 'POST', body: new FormData() })).status, 401);
+
+  const accepted = await upload(4 * 1024 * 1024);
+  assert.equal(accepted.status, 201);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.path, '/processes/draft/upload');
+  assert.match(seen[0]!.contentType ?? '', /^multipart\/form-data; boundary=/);
+  assert.ok(seen[0]!.size > 4 * 1024 * 1024);
+
+  const tooLarge = await upload(6 * 1024 * 1024);
+  assert.equal(tooLarge.status, 413);
+  assert.deepEqual(await tooLarge.json(), { error: 'request_too_large' });
+
+  const bigJson = await fetch(`${gwUrl}/processes/draft`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ reportText: 'x'.repeat(300 * 1024) }),
+  });
+  assert.equal(bigJson.status, 413);
+  assert.equal(seen.length, 1);
+});
