@@ -29,7 +29,11 @@ async function listen(t: TestContext, fetch: Handler) {
 const b64 = (s: string) => Buffer.from(s).toString('base64url');
 
 /** Fake Google: OAuth (with PKCE check), userinfo, Gmail, Drive, Calendar, revoke. */
-function fakeGoogle() {
+function fakeGoogle(hooks: {
+  rejectAccessToken?: (token: string) => boolean;
+  rejectRefresh?: boolean;
+  includeCalendarScope?: boolean;
+} = {}) {
   const seen = { challenge: '', revoked: [] as string[], refreshes: 0 };
   const handler: Handler = async (request) => {
     const u = new URL(request.url);
@@ -40,12 +44,12 @@ function fakeGoogle() {
         const verifier = form.get('code_verifier') ?? '';
         const challenge = createHash('sha256').update(verifier).digest('base64url');
         if (form.get('code') !== 'good-code' || challenge !== seen.challenge) return json({ error: 'invalid_grant' }, 400);
-        return json({
-          access_token: 'access-1', expires_in: 3600, refresh_token: 'refresh-secret',
-          scope: 'openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly',
-        });
+        const scopes = ['openid', 'email', 'https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/drive.readonly'];
+        if (hooks.includeCalendarScope) scopes.push('https://www.googleapis.com/auth/calendar.readonly');
+        return json({ access_token: 'access-1', expires_in: 3600, refresh_token: 'refresh-secret', scope: scopes.join(' ') });
       }
       seen.refreshes++;
+      if (hooks.rejectRefresh) return json({ error: 'invalid_grant' }, 400);
       return form.get('refresh_token') === 'refresh-secret'
         ? json({ access_token: 'access-2', expires_in: 3600 })
         : json({ error: 'invalid_grant' }, 400);
@@ -54,7 +58,9 @@ function fakeGoogle() {
       seen.revoked.push(new URLSearchParams(await request.text()).get('token') ?? '');
       return new Response(null);
     }
-    if (!/^Bearer access-[12]$/.test(request.headers.get('authorization') ?? '')) return json({ error: {} }, 401);
+    const authHeader = request.headers.get('authorization') ?? '';
+    const bearer = authHeader.replace(/^Bearer /, '');
+    if (!/^access-[12]$/.test(bearer) || hooks.rejectAccessToken?.(bearer)) return json({ error: {} }, 401);
     if (u.pathname === '/userinfo') return json({ sub: 'g-123', email: 'Alice@Example.com', email_verified: true });
     if (u.pathname === '/gmail/users/me/messages') return json({ messages: [{ id: 'm1' }] });
     if (u.pathname === '/gmail/users/me/messages/m1') {
@@ -84,16 +90,29 @@ function fakeGoogle() {
       });
     }
     if (u.pathname === '/drive/files/d1/export') return new Response('x'.repeat(9_000), { headers: { 'content-type': 'text/plain' } });
+    if (u.pathname === '/calendar/calendars/primary/events') {
+      return json({
+        items: [
+          {
+            id: 'c1', status: 'confirmed', summary: 'Revue Q1', visibility: 'private',
+            start: { date: '2026-12-05' }, end: { date: '2026-12-06' },
+            organizer: { displayName: 'Alice', email: 'alice@example.com' },
+            attendees: [{ email: 'bob@example.com', responseStatus: 'accepted' }],
+          },
+          { id: 'c2', status: 'cancelled', summary: 'Annulé' },
+        ],
+      });
+    }
     return json({ error: { status: 'NOT_FOUND' } }, 404);
   };
   return { seen, handler };
 }
 
-async function setup(t: TestContext, mode: 'live' | 'mock') {
+async function setup(t: TestContext, mode: 'live' | 'mock', hooks: Parameters<typeof fakeGoogle>[0] = {}) {
   const signing = await generateKeyPair('EdDSA');
   const jwk = { ...await exportJWK(signing.publicKey), alg: 'EdDSA', kid: 'k' };
   const authUrl = await listen(t, () => Response.json({ keys: [jwk] }));
-  const google = fakeGoogle();
+  const google = fakeGoogle(hooks);
   const googleUrl = await listen(t, google.handler);
   const endpoints: GoogleEndpoints = {
     ...googleEndpoints,
@@ -238,4 +257,43 @@ test('rejects malformed requests', async (t) => {
   assert.equal((await call('/api/integrations/google/sync', 'a', { method: 'POST', body: '{"sinceDays":365}' })).status, 400);
   assert.equal((await call('/api/integrations/events?limit=5000', 'a')).status, 400);
   assert.equal((await call('/api/integrations/google/sync', 'a', { method: 'POST', body: 'x'.repeat(20_000) })).status, 413);
+});
+
+test('live sync refreshes invalidated cached access tokens, handles calendar, and reports 409 on revoked grants', async (t) => {
+  let rejectAccess1 = false;
+  const { call, google } = await setup(t, 'live', {
+    includeCalendarScope: true,
+    rejectAccessToken: (token) => rejectAccess1 && token === 'access-1',
+  });
+
+  const res = await call('/api/integrations/google/connect', 'alice', { method: 'POST' });
+  const url2 = new URL((await res.json() as { url: string }).url);
+  google.seen.challenge = url2.searchParams.get('code_challenge')!;
+  const cookie = res.headers.getSetCookie()[0]!.split(';')[0]!;
+  await call(`/api/integrations/google/callback?state=${url2.searchParams.get('state')}&code=good-code`, null, { headers: { cookie } });
+
+  // Cached access-1 is rejected (401) -> connector evicts cache, refreshes to access-2, and succeeds including calendar.
+  rejectAccess1 = true;
+  const sync1 = await call('/api/integrations/google/sync', 'alice', { method: 'POST', body: JSON.stringify({ sources: ['calendar'] }) });
+  assert.equal(sync1.status, 200);
+  const body1 = await sync1.json() as { synced: number; counts: Record<string, number> };
+  assert.deepEqual(body1.counts, { calendar: 1 });
+  assert.equal(google.seen.refreshes, 1);
+
+  // If access token is rejected and refresh fails with invalid_grant -> 409 reauthorization_required.
+  let rejectAllBobTokens = false;
+  const { call: callRevoked, google: googleRevoked } = await setup(t, 'live', {
+    rejectAccessToken: () => rejectAllBobTokens,
+    rejectRefresh: true,
+  });
+  const c2 = await callRevoked('/api/integrations/google/connect', 'bob', { method: 'POST' });
+  const u2 = new URL((await c2.json() as { url: string }).url);
+  googleRevoked.seen.challenge = u2.searchParams.get('code_challenge')!;
+  const ck2 = c2.headers.getSetCookie()[0]!.split(';')[0]!;
+  const cb2 = await callRevoked(`/api/integrations/google/callback?state=${u2.searchParams.get('state')}&code=good-code`, null, { headers: { cookie: ck2 } });
+  assert.match(cb2.headers.get('location')!, /status=connected/);
+  rejectAllBobTokens = true;
+  const failedSync = await callRevoked('/api/integrations/google/sync', 'bob', { method: 'POST', body: '{}' });
+  assert.equal(failedSync.status, 409);
+  assert.deepEqual(await failedSync.json(), { error: 'reauthorization_required' });
 });

@@ -100,24 +100,25 @@ export class GoogleConnector implements Connector {
     return GOOGLE_SOURCE_IDS.filter((id) => connection.scopes.includes(GOOGLE_SOURCES[id].scope));
   }
 
-  private async accessToken(connection: Connection) {
+  private async accessToken(connection: Connection): Promise<{ token: string; cached: boolean }> {
     const { api, encryptionKey, now } = this.live();
     const cached = this.accessTokens.get(connection.userId);
-    if (cached && cached.expiresAt - 60_000 > now().getTime()) return cached.token;
+    if (cached && cached.expiresAt - 60_000 > now().getTime()) return { token: cached.token, cached: true };
+    this.accessTokens.delete(connection.userId);
     if (!connection.refreshTokenEnc) throw new ReauthorizationRequiredError();
     const refreshToken = decryptSecret(encryptionKey, connection.refreshTokenEnc, this.sealContext(connection.userId));
     const tokens = await api.refresh(refreshToken);
     this.accessTokens.set(connection.userId, { token: tokens.access_token, expiresAt: now().getTime() + tokens.expires_in * 1_000 });
-    return tokens.access_token;
+    return { token: tokens.access_token, cached: false };
   }
 
   async sync(connection: Connection, options: SyncOptions): Promise<SyncResult> {
     const now = this.options.now();
     const granted = this.grantedSources(connection);
-    const result: SyncResult = { events: [], counts: {}, errors: {} };
     const requested = options.sources.filter((s): s is GoogleSourceId => s in GOOGLE_SOURCES);
 
     if (connection.mode === 'mock') {
+      const result: SyncResult = { events: [], counts: {}, errors: {} };
       for (const source of requested) {
         if (!granted.includes(source)) {
           result.errors[source] = 'scope_not_granted';
@@ -130,19 +131,40 @@ export class GoogleConnector implements Connector {
       return result;
     }
 
+    return this.syncLive(connection, requested, granted, options, now, true);
+  }
+
+  private async syncLive(
+    connection: Connection,
+    requested: GoogleSourceId[],
+    granted: GoogleSourceId[],
+    options: SyncOptions,
+    now: Date,
+    allowRetry: boolean,
+  ): Promise<SyncResult> {
     const { api } = this.live();
-    const token = await this.accessToken(connection);
+    const result: SyncResult = { events: [], counts: {}, errors: {} };
+    const authorized: GoogleSourceId[] = [];
     for (const source of requested) {
-      if (!granted.includes(source)) {
-        result.errors[source] = 'scope_not_granted';
-        continue;
-      }
+      if (granted.includes(source)) authorized.push(source);
+      else result.errors[source] = 'scope_not_granted';
+    }
+    if (authorized.length === 0) return result;
+
+    const { token, cached } = await this.accessToken(connection);
+    for (const source of authorized) {
       try {
         const drafts = await fetchers[source](api, token, options.sinceDays, options.maxItemsPerSource);
         result.events.push(...drafts.map((d) => toCanonical(connection.userId, d, now)));
         result.counts[source] = drafts.length;
       } catch (error) {
-        if (error instanceof ReauthorizationRequiredError) throw error;
+        if (error instanceof ReauthorizationRequiredError) {
+          this.accessTokens.delete(connection.userId);
+          if (cached && allowRetry) {
+            return this.syncLive(connection, requested, granted, options, now, false);
+          }
+          throw error;
+        }
         result.errors[source] = error instanceof GoogleApiError ? error.reason : 'sync_failed';
       }
     }

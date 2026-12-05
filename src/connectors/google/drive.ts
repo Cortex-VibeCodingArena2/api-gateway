@@ -1,5 +1,6 @@
 import type { Visibility } from '../../canonical.js';
 import { mapLimit } from '../../util.js';
+import { ReauthorizationRequiredError } from '../types.js';
 import { url, type GoogleApi } from './api.js';
 import type { DraftEvent } from './event.js';
 import { GOOGLE_SOURCES } from './sources.js';
@@ -72,7 +73,8 @@ async function readContent(api: GoogleApi, token: string, file: DriveFile): Prom
     if (PLAIN.test(file.mimeType) && Number(file.size ?? Infinity) <= MAX_DOWNLOAD) {
       return await api.text(url(base, `/files/${id}`, { alt: 'media', supportsAllDrives: true }), token, MAX_DOWNLOAD);
     }
-  } catch {
+  } catch (error) {
+    if (error instanceof ReauthorizationRequiredError) throw error;
     // Export can be refused (size, owner policy): keep metadata only.
   }
   return null;
