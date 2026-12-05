@@ -1,0 +1,311 @@
+name: CI/CD Development
+
+on:
+  push:
+    branches: [develop]
+
+concurrency:
+  group: dev-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  GITEA_SERVER: ${{ github.server_url }}
+  # Fallback OCI host when TAILSCALE_GITEA_IP is not configured in Doppler.
+  GITEA_OCI_REGISTRY_HOST: gitea.mac-ops.dev
+  GITEA_OWNER: ${{ github.repository_owner }}
+  GITEA_REPO: ${{ github.repository }}
+  GITEA_REPO_NAME: ${{ github.event.repository.name }}
+  CI_IMAGE_TAG_DEFAULT: v0.1.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve-ci-registry:
+    name: Resolve Tailscale CI Registry
+    runs-on: ubuntu-arm64
+    outputs:
+      host: ${{ steps.resolve.outputs.host }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: scripts/ci
+          sparse-checkout-cone-mode: false
+      - id: resolve
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          if [ -n "${DOPPLER_TOKEN:-}" ]; then
+            tag=$(doppler run -- bash -eu -c '
+              source scripts/ci/resolve-registry.sh
+              resolve_oci_registry
+              printf "host=%s\n" "$OCI_REGISTRY_HOST" >> "$GITHUB_OUTPUT"
+              printf "%s" "${CI_IMAGE_TAG:-$CI_IMAGE_TAG_DEFAULT}"
+            ')
+          else
+            source scripts/ci/resolve-registry.sh
+            resolve_oci_registry
+            printf 'host=%s\n' "$OCI_REGISTRY_HOST" >> "$GITHUB_OUTPUT"
+            tag="$CI_IMAGE_TAG_DEFAULT"
+          fi
+          if [[ ! $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo 'CI_IMAGE_TAG is not a valid image tag.' >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+  quick-checks:
+    name: Build, Tests & Audit
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-base:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Test external report conversion
+        run: python3 -m unittest discover -s scripts/ci/tests
+      - name: Build, test & audit api-gateway
+        run: |
+          npm ci
+          npm run build
+          mkdir -p coverage
+          node --import tsx --test --experimental-test-coverage \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \
+            test/*.test.ts
+          python3 scripts/ci/scan-findings.py npm -- npm audit --omit=dev --audit-level=high --json
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with:
+          name: backend-coverage
+          path: coverage/lcov.info
+      - if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: scan-findings-npm, path: ci-findings/npm.json, if-no-files-found: warn}
+
+  build-and-publish:
+    name: Build Secretless, Trivy & Push Dev
+    needs: [resolve-ci-registry, quick-checks]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {fetch-depth: 0}
+      - name: Build candidate image without secrets
+        run: |
+          candidate="cortex-api-gateway:dev-${GITHUB_SHA::12}-${GITHUB_RUN_ID}"
+          docker build --tag "$candidate" .
+          echo "CANDIDATE=$candidate" >> "$GITHUB_ENV"
+      - name: Trivy image scan (non-blocking vuln report + secret gate)
+        run: |
+          python3 scripts/ci/scan-findings.py trivy -- trivy image --scanners secret --format json --exit-code 1 "$CANDIDATE"
+          python3 scripts/ci/scan-findings.py trivy -- trivy image --scanners vuln --format json --exit-code 0 --ignorefile .trivyignore "$CANDIDATE"
+      - name: Publish dev image to Gitea Registry via regctl
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
+          semver=$(scripts/ci/next-version.sh)
+          doppler run -- bash scripts/ci/push-oci-image.sh "$CANDIDATE" "dev-${GITHUB_SHA::12}" develop "${semver}-dev.${GITHUB_SHA::7}"
+      - if: always()
+        run: |
+          if [ -n "${CANDIDATE:-}" ]; then
+            docker image rm -f "$CANDIDATE" >/dev/null 2>&1 || true
+          fi
+
+  api-smoke-bruno-and-zap:
+    name: Bruno Smoke & OWASP ZAP DAST (non-blocking)
+    needs: [resolve-ci-registry, build-and-publish]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Start ephemeral Compose stack from candidate image
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
+          tag="dev-${GITHUB_SHA::12}"
+          doppler run -- bash scripts/ci/load-candidate-images.sh "$tag"
+          export GATEWAY_IMAGE="cortex-api-gateway:${tag}"
+          scripts/ci/start-ephemeral-stack.sh
+      - working-directory: bruno
+        run: |
+          base_url="${CI_SMOKE_API_URL:-${CI_API_URL:?}}"
+          bru_cmd=(bru)
+          command -v bru >/dev/null 2>&1 || bru_cmd=(npx --no-install @usebruno/cli)
+          "${bru_cmd[@]}" run Health --env local --env-var "baseUrl=${base_url}"
+          "${bru_cmd[@]}" run "Auth/Auth OK.bru" --env local --env-var "baseUrl=${base_url}"
+      - run: ZAP_TARGET_URL="${CI_API_URL:?}/healthz" scripts/ci/run-zap-scans.sh
+      - if: always()
+        run: |
+          scripts/ci/stop-ephemeral-stack.sh
+          docker image rm -f "cortex-api-gateway:dev-${GITHUB_SHA::12}" >/dev/null 2>&1 || true
+      - if: always()
+        continue-on-error: true
+        run: python3 scripts/ci/scan-findings.py zap --report zap-reports/zap-report.json
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: scan-findings-zap, path: ci-findings/zap.json, if-no-files-found: warn}
+
+  gitleaks:
+    name: Gitleaks (non-blocking)
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {fetch-depth: 0}
+      - run: |
+          report=$(mktemp)
+          trap 'rm -f "$report"' EXIT
+          python3 scripts/ci/scan-findings.py gitleaks --report "$report" -- gitleaks detect --source . --config .gitleaks.toml --redact --report-format json --report-path "$report"
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: scan-findings-gitleaks, path: ci-findings/gitleaks.json, if-no-files-found: warn}
+
+  semgrep:
+    name: Semgrep SAST (non-blocking)
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          semgrep_bin="$(command -v semgrep || find /opt/venvs -maxdepth 3 -name semgrep -type f -executable 2>/dev/null | head -n1 || true)"
+          test -n "$semgrep_bin"
+          python3 scripts/ci/scan-findings.py semgrep --sonar-report -- "$semgrep_bin" scan --config auto --json
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: scan-findings-semgrep, path: ci-findings/semgrep.json, if-no-files-found: warn}
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: sonar-semgrep, path: ci-findings/sonar/semgrep.sarif, if-no-files-found: warn}
+
+  trivy-fs:
+    name: Trivy Filesystem Scan (non-blocking)
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: python3 scripts/ci/scan-findings.py trivy -- trivy fs --scanners vuln --format json --exit-code 0 --ignorefile .trivyignore .
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: scan-findings-trivy, path: ci-findings/trivy.json, if-no-files-found: warn}
+
+  hadolint:
+    name: Hadolint (non-blocking)
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: python3 scripts/ci/scan-findings.py hadolint --sonar-report -- hadolint --config .hadolint.yaml --failure-threshold error --format json Dockerfile
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: scan-findings-hadolint, path: ci-findings/hadolint.json, if-no-files-found: warn}
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: sonar-hadolint, path: ci-findings/sonar/hadolint.json, if-no-files-found: warn}
+
+  checkov:
+    name: Checkov IaC Scan (non-blocking)
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          checkov_bin="$(command -v checkov || find /opt/venvs -maxdepth 3 -name checkov -type f -executable 2>/dev/null | head -n1 || true)"
+          test -n "$checkov_bin"
+          python3 scripts/ci/scan-findings.py checkov -- "$checkov_bin" -f Dockerfile --framework dockerfile --skip-check CKV_DOCKER_2 --output json --quiet || true
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with:
+          name: scan-findings-checkov
+          path: ci-findings/checkov.json
+          if-no-files-found: warn
+
+  sonarqube:
+    name: SonarQube (non-blocking)
+    needs: [resolve-ci-registry, quick-checks, semgrep, hadolint]
+    if: ${{ !cancelled() && needs.quick-checks.result == 'success' }}
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {fetch-depth: 0}
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        with: {name: backend-coverage, path: coverage}
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        continue-on-error: true
+        with: {name: sonar-semgrep, path: ci-external-reports}
+      - uses: actions/download-artifact@9bc31d5ccc31df68ecc42ccf4149144866c47d8a # v3.0.2
+        continue-on-error: true
+        with: {name: sonar-hadolint, path: ci-external-reports}
+      - name: Run SonarQube analysis
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+          SONAR_TOKEN: "${{ secrets.SONAR_TOKEN }}"
+        run: |
+          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
+          [ -n "${SONAR_TOKEN:-}" ] || unset SONAR_TOKEN
+          doppler run -- bash scripts/ci/run-sonarqube.sh
+      - if: always()
+        continue-on-error: true
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+          SONAR_TOKEN: "${{ secrets.SONAR_TOKEN }}"
+          SONAR_PROJECT_KEY: "${{ github.event.repository.name }}"
+        run: |
+          [ -n "${SONAR_TOKEN:-}" ] || unset SONAR_TOKEN
+          doppler run -- python3 scripts/ci/export-sonar-findings.py
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: scan-findings-sonarqube, path: ci-findings/sonarqube.json, if-no-files-found: warn}
+
+  notify-discord:
+    name: Notify Discord
+    if: always()
+    continue-on-error: true
+    needs: [resolve-ci-registry, quick-checks, build-and-publish, api-smoke-bruno-and-zap, gitleaks, semgrep, trivy-fs, hadolint, checkov, sonarqube]
+    runs-on: ubuntu-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+          DEPLOY_ENV: CI/CD développement
+          CI_ADVISORY_SCANS: "true"
+          CI_CHECK_QUICK_CHECKS: "${{ needs.quick-checks.result }}"
+          CI_CHECK_BUILD_PUBLISH: "${{ needs.build-and-publish.result }}"
+          CI_CHECK_BRUNO_ZAP: "${{ needs.api-smoke-bruno-and-zap.result }}"
+          CI_CHECK_GITLEAKS: "${{ needs.gitleaks.result }}"
+          CI_CHECK_SEMGREP: "${{ needs.semgrep.result }}"
+          CI_CHECK_TRIVY_FS: "${{ needs.trivy-fs.result }}"
+          CI_CHECK_HADOLINT: "${{ needs.hadolint.result }}"
+          CI_CHECK_CHECKOV: "${{ needs.checkov.result }}"
+          CI_CHECK_SONARQUBE: "${{ needs.sonarqube.result }}"
+        run: |
+          if [ -z "${DOPPLER_TOKEN:-}" ]; then
+            echo "DOPPLER_CI_SERVICE_TOKEN unset; skipping Discord notification."
+            exit 0
+          fi
+          doppler run -- bash scripts/ci/notify-discord.sh
