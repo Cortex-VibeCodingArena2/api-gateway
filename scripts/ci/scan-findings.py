@@ -36,14 +36,15 @@ def parse_findings(tool: str, raw_text: str) -> list[dict]:
             )
     elif tool == "semgrep" and isinstance(data, dict):
         for res in data.get("results", []):
+            rule_id = res.get("check_id")
             findings.append(
                 {
                     "tool": "semgrep",
-                    "rule": res.get("check_id"),
+                    "rule": rule_id,
                     "severity": (res.get("extra") or {}).get("severity", "WARNING"),
                     "file": res.get("path"),
                     "line": (res.get("start") or {}).get("line"),
-                    "message": (res.get("extra") or {}).get("message"),
+                    "message": f"Semgrep rule: {rule_id}",
                 }
             )
     elif tool == "trivy" and isinstance(data, dict):

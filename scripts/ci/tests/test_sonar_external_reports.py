@@ -31,6 +31,12 @@ class SonarExternalReportTests(unittest.TestCase):
                 path.name: json.loads(path.read_text(encoding="utf-8"))
                 for path in (Path(directory) / "ci-findings" / "sonar").glob("*")
             }
+            raw_finding = Path(directory) / "ci-findings" / f"{tool}.json"
+            self._last_raw = (
+                json.loads(raw_finding.read_text(encoding="utf-8"))
+                if raw_finding.exists()
+                else None
+            )
             return result, outputs
 
     def test_semgrep_exports_only_security_and_no_source_content(self):
@@ -84,6 +90,7 @@ class SonarExternalReportTests(unittest.TestCase):
         self.assertEqual(location["artifactLocation"]["uri"], "src/app.ts")
         self.assertEqual(location["region"], {"startLine": 4})
         self.assertNotIn("sensitive fixture detail", json.dumps(sarif))
+        self.assertNotIn("sensitive fixture detail", json.dumps(self._last_raw))
 
     def test_blocking_nonsecurity_semgrep_finding_is_logged_without_source(self):
         report = {
