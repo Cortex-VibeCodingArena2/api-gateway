@@ -145,10 +145,12 @@ Variables : `GOOGLE_MODE` (`mock` par défaut, `live` exige `GOOGLE_CLIENT_ID`, 
 
 | Code | Corps JSON | Cause |
 | :--- | :--- | :--- |
+| `400` | `{"error":"invalid_request"}` | Paramètres de requête ou corps JSON invalide sur `/api/integrations/*` |
 | `401` | `{"error":"unauthorized"}` | JWT absent, invalide, expiré ou claims invalides |
 | `403` | `{"error":"untrusted_origin"}` | En-tête `Origin` non autorisé sur `POST /api/auth/*` |
 | `404` | `{"error":"not_found"}` | Chemin `/api/auth/*` non canonique ou route inconnue |
-| `413` | `{"error":"request_too_large"}` | Corps de requête > 64 Ko sur `/api/auth/*` |
+| `409` | `{"error":"not_connected" \| "sync_in_progress" \| "reauthorization_required"}` | Connexion Google absente, synchro déjà active ou consentement révoqué |
+| `413` | `{"error":"request_too_large"}` | Corps > 64 Ko sur `/api/auth/*` ou > 16 Ko sur `/api/integrations/*` |
 | `429` | `{"error":"rate_limited"}` | Limite de 120 req/min/IP atteinte sur `/api/auth/*` |
 | `500` | `{"error":"internal_error"}` | Erreur interne non gérée |
 | `502` | `{"error":"auth_service_unavailable"}` | `authentication-service` injoignable |
