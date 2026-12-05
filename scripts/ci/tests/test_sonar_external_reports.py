@@ -175,3 +175,45 @@ class SonarExternalReportTests(unittest.TestCase):
                 encoding="utf-8"
             )
             self.assertNotIn("SECRET_LEAK_TOKEN", written)
+
+    def test_trivy_secret_match_and_stderr_are_not_leaked(self):
+        report = {
+            "Results": [
+                {
+                    "Target": "dist/config.js",
+                    "Secrets": [
+                        {
+                            "RuleID": "generic-api-key",
+                            "Severity": "CRITICAL",
+                            "StartLine": 12,
+                            "Title": "Generic API Key",
+                            "Match": "RAW_SECRET_VALUE_9999",
+                        }
+                    ],
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(CI_SCRIPTS / "scan-findings.py"),
+                    "trivy",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    f"import sys; sys.stderr.write('RAW_STDERR_SECRET\\n'); print({json.dumps(report)!r}); raise SystemExit(1)",
+                ],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn("RAW_STDERR_SECRET", result.stderr)
+            self.assertNotIn("RAW_SECRET_VALUE_9999", result.stderr)
+            self.assertIn("generic-api-key", result.stderr)
+            written = (Path(directory) / "ci-findings" / "trivy.json").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn("RAW_SECRET_VALUE_9999", written)

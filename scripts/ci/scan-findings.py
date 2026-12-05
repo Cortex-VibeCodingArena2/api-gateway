@@ -148,6 +148,16 @@ def print_semgrep_diagnostics(findings: list[dict], exit_code: int) -> None:
             print(f"[semgrep] {path!r}:{line}: {rule!r}", file=sys.stderr)
 
 
+def print_trivy_diagnostics(findings: list[dict], exit_code: int) -> None:
+    print(f"[trivy] Scan exited with status {exit_code}.", file=sys.stderr)
+    for finding in findings:
+        path = finding.get("file")
+        rule = finding.get("rule")
+        severity = finding.get("severity")
+        if isinstance(path, str) and isinstance(rule, str):
+            print(f"[trivy] {path!r}: {rule!r} ({severity!r})", file=sys.stderr)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -182,7 +192,7 @@ def main() -> int:
         exit_code = proc.returncode
         raw_output = proc.stdout
         if proc.stderr:
-            if args.tool in ("semgrep", "gitleaks"):
+            if args.tool in ("semgrep", "gitleaks", "trivy"):
                 print(
                     f"[scan-findings] {args.tool} stderr suppressed ({len(proc.stderr)} bytes).",
                     file=sys.stderr,
@@ -200,6 +210,8 @@ def main() -> int:
     findings = parse_findings(args.tool, raw_output)
     if args.tool == "semgrep" and args.sonar_report and exit_code:
         print_semgrep_diagnostics(findings, exit_code)
+    elif args.tool == "trivy" and exit_code:
+        print_trivy_diagnostics(findings, exit_code)
     out_dir = Path("ci-findings")
     out_dir.mkdir(parents=True, exist_ok=True)
     payload = {
