@@ -1,0 +1,166 @@
+name: CI/CD Production
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: prod-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  GITEA_SERVER: ${{ github.server_url }}
+  # Fallback OCI host when TAILSCALE_GITEA_IP is not configured in Doppler.
+  GITEA_OCI_REGISTRY_HOST: gitea.mac-ops.dev
+  GITEA_OWNER: ${{ github.repository_owner }}
+  GITEA_REPO: ${{ github.repository }}
+  GITEA_REPO_NAME: ${{ github.event.repository.name }}
+  CI_IMAGE_TAG_DEFAULT: v0.1.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve-ci-registry:
+    name: Resolve Tailscale CI Registry
+    runs-on: ubuntu-arm64
+    outputs:
+      host: ${{ steps.resolve.outputs.host }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: scripts/ci
+          sparse-checkout-cone-mode: false
+      - id: resolve
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          if [ -n "${DOPPLER_TOKEN:-}" ]; then
+            tag=$(doppler run -- bash -eu -c '
+              source scripts/ci/resolve-registry.sh
+              resolve_oci_registry
+              printf "host=%s\n" "$OCI_REGISTRY_HOST" >> "$GITHUB_OUTPUT"
+              printf "%s" "${CI_IMAGE_TAG:-$CI_IMAGE_TAG_DEFAULT}"
+            ')
+          else
+            source scripts/ci/resolve-registry.sh
+            resolve_oci_registry
+            printf 'host=%s\n' "$OCI_REGISTRY_HOST" >> "$GITHUB_OUTPUT"
+            tag="$CI_IMAGE_TAG_DEFAULT"
+          fi
+          if [[ ! $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo 'CI_IMAGE_TAG is not a valid image tag.' >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+  verify-signature-and-pr:
+    name: Verify Signed Merge & PR Gate
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-base:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {fetch-depth: 0}
+      - env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+          GITHUB_TOKEN: "${{ github.token }}"
+          TARGET_SHA: "${{ github.sha }}"
+          BEFORE_SHA: "${{ github.event.before }}"
+          REQUIRE_PR_CHECKS: "true"
+        run: |
+          if [ -n "${DOPPLER_TOKEN:-}" ]; then
+            doppler run -- bash scripts/ci/verify-gitea-pr-and-sig.sh
+          else
+            bash scripts/ci/verify-gitea-pr-and-sig.sh
+          fi
+
+  build-and-scan-images:
+    name: Build Secretless & Final Trivy
+    needs: [resolve-ci-registry, verify-signature-and-pr]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build production image without secrets
+        run: |
+          candidate="cortex-api-gateway:rc-${GITHUB_SHA::12}"
+          docker build --tag "$candidate" .
+          echo "CANDIDATE=$candidate" >> "$GITHUB_ENV"
+      - name: Final Trivy image scan (CRITICAL/HIGH & secrets) & SBOM
+        run: |
+          python3 scripts/ci/scan-findings.py trivy -- trivy image --scanners vuln,secret --severity HIGH,CRITICAL --format json --exit-code 1 --ignorefile .trivyignore "$CANDIDATE"
+          mkdir -p sbom
+          trivy image --format cyclonedx --output "sbom/api-gateway-sbom.cdx.json" "$CANDIDATE"
+      - name: Push RC candidate to Gitea Registry via regctl
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
+          doppler run -- bash scripts/ci/push-oci-image.sh "$CANDIDATE" "rc-${GITHUB_SHA::12}"
+      - if: always()
+        run: |
+          if [ -n "${CANDIDATE:-}" ]; then
+            docker image rm -f "$CANDIDATE" >/dev/null 2>&1 || true
+          fi
+      - uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: sbom-api-gateway, path: sbom/api-gateway-sbom.cdx.json}
+
+  sonarqube:
+    name: SonarQube (main)
+    needs: [resolve-ci-registry, verify-signature-and-pr]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {fetch-depth: 0}
+      - env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+          SONAR_TOKEN: "${{ secrets.SONAR_TOKEN }}"
+        run: |
+          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
+          [ -n "${SONAR_TOKEN:-}" ] || unset SONAR_TOKEN
+          export SONAR_WAIT_GATE=true
+          doppler run -- bash scripts/ci/run-sonarqube.sh
+
+  promote-and-deploy-prod:
+    name: Promote Production Image & Tag
+    needs: [resolve-ci-registry, verify-signature-and-pr, build-and-scan-images, sonarqube]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-base:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {fetch-depth: 0}
+      - env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
+          doppler run -- bash scripts/ci/promote-oci-and-tag.sh
+
+  notify-discord:
+    name: Notify Discord
+    if: always()
+    continue-on-error: true
+    needs: [resolve-ci-registry, verify-signature-and-pr, build-and-scan-images, sonarqube, promote-and-deploy-prod]
+    runs-on: ubuntu-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+          DEPLOY_ENV: CI/CD production
+          CI_CHECK_SIGNATURE_PR_GATE: "${{ needs.verify-signature-and-pr.result }}"
+          CI_CHECK_BUILD_TRIVY: "${{ needs.build-and-scan-images.result }}"
+          CI_CHECK_SONARQUBE: "${{ needs.sonarqube.result }}"
+          CI_CHECK_PROMOTE_PROD: "${{ needs.promote-and-deploy-prod.result }}"
+        run: |
+          if [ -z "${DOPPLER_TOKEN:-}" ]; then
+            echo "DOPPLER_CI_SERVICE_TOKEN unset; skipping Discord notification."
+            exit 0
+          fi
+          doppler run -- bash scripts/ci/notify-discord.sh

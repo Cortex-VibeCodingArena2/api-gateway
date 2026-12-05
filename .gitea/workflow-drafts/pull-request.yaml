@@ -1,0 +1,309 @@
+name: Pull Request Validation
+
+on:
+  pull_request:
+    branches: [develop, main]
+
+concurrency:
+  group: pr-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GITEA_SERVER: ${{ github.server_url }}
+  # Public fallback when the non-secret CI_REGISTRY_HOST variable is unset.
+  GITEA_OCI_REGISTRY_HOST: gitea.mac-ops.dev
+  GITEA_OWNER: ${{ github.repository_owner }}
+  GITEA_REPO: ${{ github.repository }}
+  GITEA_REPO_NAME: ${{ github.event.repository.name }}
+  CI_IMAGE_TAG: ${{ vars.CI_IMAGE_TAG || 'v0.1.0' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve-ci-registry:
+    name: Resolve Tailscale CI Registry
+    runs-on: ubuntu-arm64
+    container:
+      image: docker.io/library/python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+    outputs:
+      host: ${{ steps.resolve.outputs.host }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - id: resolve
+        env:
+          CI_REGISTRY_HOST: ${{ vars.CI_REGISTRY_HOST }}
+        run: |
+          host="${CI_REGISTRY_HOST:-$GITEA_OCI_REGISTRY_HOST}"
+          tag="$CI_IMAGE_TAG"
+          if [[ ! $host =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]*[a-zA-Z0-9])?(:[0-9]{1,5})?$ ]]; then
+            echo 'CI_REGISTRY_HOST must be a hostname or IPv4 address with an optional port.' >&2
+            exit 1
+          fi
+          if [[ ! $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo 'CI_IMAGE_TAG is not a valid image tag.' >&2
+            exit 1
+          fi
+          printf 'host=%s\ntag=%s\n' "$host" "$tag" >> "$GITHUB_OUTPUT"
+
+  verify-signed-commits:
+    name: Verify Signed Commits (PR -> main)
+    if: github.base_ref == 'main'
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-base:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.base_ref }}
+          fetch-depth: 0
+      - name: Verify commit signatures
+        env:
+          GITHUB_TOKEN: "${{ github.token }}"
+          BASE_SHA: "${{ github.event.pull_request.base.sha }}"
+          TARGET_SHA: "${{ github.event.pull_request.head.sha }}"
+        run: |
+          : "${BASE_SHA:?}" "${TARGET_SHA:?}"
+          git fetch --no-tags origin "${TARGET_SHA}"
+          if [ -f scripts/ci/verify-gitea-pr-and-sig.sh ]; then
+            bash scripts/ci/verify-gitea-pr-and-sig.sh
+          else
+            commits="$(git rev-list "${BASE_SHA}..${TARGET_SHA}")"
+            test -n "$commits"
+            python3 - "${GITEA_SERVER%/}" "$GITEA_REPO" "$commits" <<'PYEOF'
+          import json, os, sys, urllib.request
+          server, repo, commits_raw = sys.argv[1:]
+          headers = {"Accept": "application/json", "Authorization": f"token {os.environ['GITHUB_TOKEN']}"}
+          failed = False
+          for sha in commits_raw.splitlines():
+              req = urllib.request.Request(f"{server}/api/v1/repos/{repo}/git/commits/{sha}", headers=headers)
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  verif = (json.loads(resp.read().decode("utf-8")).get("commit") or {}).get("verification") or {}
+              verified = verif.get("verified") is True
+              print(f"[sig-check] {sha[:12]} verified={verified} reason={verif.get('reason') or 'unsigned'}")
+              if not verified:
+                  failed = True
+          if failed:
+              sys.exit("ERROR: At least one commit is missing a verified cryptographic signature.")
+          PYEOF
+          fi
+
+  lint-and-typecheck:
+    name: Build, Typecheck & Compose Config
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-base:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Typecheck & build api-gateway
+        run: |
+          npm ci
+          npm run build
+      - name: Validate CI Docker Compose config
+        run: GATEWAY_IMAGE=ci-validation docker compose -f docker-compose.ci.yml config -q
+
+  unit-tests:
+    name: Unit Tests & Dependency Audit
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-base:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Test external report conversion
+        run: python3 -m unittest discover -s scripts/ci/tests
+      - name: Run api-gateway unit tests & npm audit
+        run: |
+          npm ci
+          node --import tsx --test test/*.test.ts
+          npm audit --omit=dev --audit-level=high
+
+  gitleaks:
+    name: Gitleaks
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: {fetch-depth: 0}
+      - run: |
+          report=$(mktemp)
+          trap 'rm -f "$report"' EXIT
+          python3 scripts/ci/scan-findings.py gitleaks --report "$report" -- gitleaks detect --source . --config .gitleaks.toml --redact --report-format json --report-path "$report"
+
+  semgrep:
+    name: Semgrep SAST
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          semgrep_bin="$(command -v semgrep || find /opt/venvs -maxdepth 3 -name semgrep -type f -executable 2>/dev/null | head -n1 || true)"
+          test -n "$semgrep_bin"
+          python3 scripts/ci/scan-findings.py semgrep --sonar-report -- \
+            "$semgrep_bin" scan --config auto --error --severity ERROR --json
+
+  trivy-fs:
+    name: Trivy Filesystem Scan
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: python3 scripts/ci/scan-findings.py trivy -- trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --format json --exit-code 1 --ignorefile .trivyignore .
+
+  hadolint:
+    name: Hadolint & ShellCheck
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          python3 scripts/ci/scan-findings.py hadolint --sonar-report -- \
+            hadolint --config .hadolint.yaml --failure-threshold error --format json Dockerfile
+          shellcheck --severity=warning scripts/ci/*.sh
+
+  checkov:
+    name: Checkov IaC Scan (Dockerfile)
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: |
+          checkov_bin="$(command -v checkov || find /opt/venvs -maxdepth 3 -name checkov -type f -executable 2>/dev/null | head -n1 || true)"
+          test -n "$checkov_bin"
+          # Healthchecks are configured at Compose/Kubernetes probe level (/healthz, /readyz).
+          "$checkov_bin" -f Dockerfile --framework dockerfile --skip-check CKV_DOCKER_2 --compact --quiet
+
+  build-and-smoke:
+    name: Build, Trivy, Bruno Smoke & OWASP ZAP
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build candidate image without secrets
+        run: |
+          candidate="cortex-api-gateway:pr-${GITHUB_SHA::12}-${GITHUB_RUN_ID}"
+          docker build --tag "$candidate" .
+          echo "CANDIDATE=$candidate" >> "$GITHUB_ENV"
+      - name: Trivy image vulnerability & secret scan
+        run: python3 scripts/ci/scan-findings.py trivy -- trivy image --scanners vuln,secret --severity HIGH,CRITICAL --format json --exit-code 1 --ignorefile .trivyignore "$CANDIDATE"
+      - name: Start ephemeral Compose stack from local candidate image
+        run: |
+          export GATEWAY_IMAGE="$CANDIDATE"
+          scripts/ci/start-ephemeral-stack.sh
+      - name: Run Bruno Health & Auth OK smoke tests
+        working-directory: bruno
+        run: |
+          base_url="${CI_SMOKE_API_URL:-${CI_API_URL:?}}"
+          bru_cmd=(bru)
+          command -v bru >/dev/null 2>&1 || bru_cmd=(npx --no-install @usebruno/cli)
+          "${bru_cmd[@]}" run Health --env local --env-var "baseUrl=${base_url}"
+          "${bru_cmd[@]}" run "Auth/Auth OK.bru" --env local --env-var "baseUrl=${base_url}"
+      - name: Run OWASP ZAP baseline against gateway
+        run: ZAP_TARGET_URL="${CI_API_URL:?}/healthz" scripts/ci/run-zap-scans.sh
+      - if: always()
+        run: |
+          scripts/ci/stop-ephemeral-stack.sh
+          if [ -n "${CANDIDATE:-}" ]; then
+            docker image rm -f "$CANDIDATE" >/dev/null 2>&1 || true
+          fi
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with:
+          name: pr-api-zap-reports
+          path: |
+            zap-reports/
+            .ci-stack.log
+          if-no-files-found: ignore
+
+  required-qa-main:
+    name: Required QA (main)
+    if: ${{ always() && github.base_ref == 'main' }}
+    needs:
+      - resolve-ci-registry
+      - verify-signed-commits
+      - lint-and-typecheck
+      - unit-tests
+      - gitleaks
+      - semgrep
+      - trivy-fs
+      - hadolint
+      - checkov
+      - build-and-smoke
+    # Keep the required status independent of the Gitea OCI registry.
+    runs-on: ubuntu-arm64
+    container:
+      image: docker.io/library/python:3.13-slim-bookworm@sha256:f0fa218d5b06f9b9235024fa061cde2cb141f726de52134471053d2d9b5324a3
+    steps:
+      - name: Require success from every QA job
+        env:
+          QA_RESULTS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          jobs = json.loads(os.environ['QA_RESULTS'])
+          failed = [f"{job}: {info.get('result')}" for job, info in jobs.items() if info.get('result') != 'success']
+          if not jobs or failed:
+              sys.exit("Required QA did not pass: " + (", ".join(failed) or "no results"))
+          PY
+
+  notify-discord:
+    name: Notify Discord
+    if: ${{ always() && github.event.pull_request.head.repo.full_name == github.repository }}
+    continue-on-error: true
+    needs:
+      - resolve-ci-registry
+      - verify-signed-commits
+      - required-qa-main
+      - lint-and-typecheck
+      - unit-tests
+      - gitleaks
+      - semgrep
+      - trivy-fs
+      - hadolint
+      - checkov
+      - build-and-smoke
+    runs-on: ubuntu-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ github.base_ref }}
+          sparse-checkout: scripts/ci
+          sparse-checkout-cone-mode: false
+      - env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+          DEPLOY_ENV: "Validation de la PR vers ${{ github.base_ref }}"
+          CI_CHECK_SIGNATURES: "${{ github.base_ref == 'main' && needs.verify-signed-commits.result || '' }}"
+          CI_CHECK_REQUIRED_QA: "${{ github.base_ref == 'main' && needs.required-qa-main.result || '' }}"
+          CI_CHECK_LINT_TYPES: "${{ needs.lint-and-typecheck.result }}"
+          CI_CHECK_UNIT_TESTS: "${{ needs.unit-tests.result }}"
+          CI_CHECK_GITLEAKS: "${{ needs.gitleaks.result }}"
+          CI_CHECK_SEMGREP: "${{ needs.semgrep.result }}"
+          CI_CHECK_TRIVY_FS: "${{ needs.trivy-fs.result }}"
+          CI_CHECK_HADOLINT: "${{ needs.hadolint.result }}"
+          CI_CHECK_CHECKOV: "${{ needs.checkov.result }}"
+          CI_CHECK_BUILD_SMOKE_ZAP: "${{ needs.build-and-smoke.result }}"
+        run: |
+          if [ -z "${DOPPLER_TOKEN:-}" ] || [ ! -f scripts/ci/notify-discord.sh ]; then
+            echo "Skipping Discord notification (missing token or base-branch script)."
+            exit 0
+          fi
+          doppler run -- bash scripts/ci/notify-discord.sh
