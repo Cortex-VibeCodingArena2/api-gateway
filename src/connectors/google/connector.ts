@@ -73,7 +73,7 @@ export class GoogleConnector implements Connector {
       userId,
       provider: GOOGLE_PROVIDER,
       externalId: identity.sub,
-      email: identity.email_verified === false ? null : identity.email?.toLowerCase() ?? null,
+      email: identity.email_verified === true ? identity.email?.toLowerCase() ?? null : null,
       scopes: (tokens.scope ?? '').split(' ').filter(Boolean).sort(),
       refreshTokenEnc: encryptSecret(encryptionKey, tokens.refresh_token, this.sealContext(userId)),
       mode: 'live',
@@ -82,13 +82,13 @@ export class GoogleConnector implements Connector {
     };
   }
 
-  mockConnection(userId: string): Connection {
+  mockConnection(userId: string, sources: GoogleSourceId[] = GOOGLE_SOURCE_IDS): Connection {
     return {
       userId,
       provider: GOOGLE_PROVIDER,
       externalId: `mock-${userId}`,
       email: 'demo@helios-robotics.example',
-      scopes: GOOGLE_SOURCE_IDS.map((id) => GOOGLE_SOURCES[id].scope),
+      scopes: sources.map((id) => GOOGLE_SOURCES[id].scope).sort(),
       refreshTokenEnc: null,
       mode: 'mock',
       connectedAt: this.options.now(),
@@ -97,7 +97,6 @@ export class GoogleConnector implements Connector {
   }
 
   grantedSources(connection: Connection): GoogleSourceId[] {
-    if (connection.mode === 'mock') return [...GOOGLE_SOURCE_IDS];
     return GOOGLE_SOURCE_IDS.filter((id) => connection.scopes.includes(GOOGLE_SOURCES[id].scope));
   }
 
@@ -120,6 +119,10 @@ export class GoogleConnector implements Connector {
 
     if (connection.mode === 'mock') {
       for (const source of requested) {
+        if (!granted.includes(source)) {
+          result.errors[source] = 'scope_not_granted';
+          continue;
+        }
         const drafts = mockDrafts(source, now).slice(0, options.maxItemsPerSource);
         result.events.push(...drafts.map((d) => toCanonical(connection.userId, d, now)));
         result.counts[source] = drafts.length;

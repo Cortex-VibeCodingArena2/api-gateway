@@ -74,7 +74,7 @@ export function googleRoutes({ store, google, frontendUrl, secureCookies, requir
     const userId = c.get('userId');
 
     if (google.mode === 'mock') {
-      await store.upsertConnection(google.mockConnection(userId));
+      await store.upsertConnection(google.mockConnection(userId, body.data.sources));
       return c.json({ mode: 'mock', connected: true, url: back('connected') });
     }
 
