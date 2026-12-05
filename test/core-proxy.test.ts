@@ -5,6 +5,7 @@ import { serve } from '@hono/node-server';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../src/app.js';
 import { gatewayEnv } from '../src/env.js';
+import { createCoreProxy } from '../src/routes/core-proxy.js';
 
 const issuer = 'http://localhost:8080';
 const frontend = 'http://localhost:5173';
@@ -93,6 +94,149 @@ test('core routes require JWT, inject verified x-user-id/role/email, strip forge
   assert.equal(seen[3]!.path, '/processes/draft');
 });
 
+test('GET /org proxies with verified identity headers, requires JWT, and rejects non-GET methods', async (t) => {
+  const signing = await generateKeyPair('EdDSA');
+  const jwk = { ...await exportJWK(signing.publicKey), alg: 'EdDSA', kid: 'k' };
+  const authUrl = await listen(t, () => Response.json({ keys: [jwk] }));
+  const seen: Array<{ method: string; path: string; headers: Headers }> = [];
+  const coreUrl = await listen(t, async (request) => {
+    seen.push({ method: request.method, path: new URL(request.url).pathname, headers: request.headers });
+    return Response.json({ nodes: [] });
+  });
+
+  const env = gatewayEnv.parse({
+    AUTH_SERVICE_URL: authUrl,
+    CORE_SERVICE_URL: coreUrl,
+    BETTER_AUTH_URL: issuer,
+    FRONTEND_URL: frontend,
+  });
+  const gwUrl = await listen(t, createApp(env).fetch);
+
+  const jwt = await new SignJWT({ email: 'Claire@Cortex-Demo.fr', role: 'Finance' })
+    .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
+    .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('claire')
+    .sign(signing.privateKey);
+
+  const unauth = await fetch(`${gwUrl}/org`);
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get('www-authenticate'), 'Bearer');
+
+  const ok = await fetch(`${gwUrl}/org`, {
+    headers: {
+      authorization: `Bearer ${jwt}`,
+      origin: frontend,
+      'x-user-id': 'alexandre',
+      'x-user-role': 'direction',
+      'x-user-email': 'hacker@evil.example',
+    },
+  });
+  assert.equal(ok.status, 200);
+  assert.equal(ok.headers.get('cache-control'), 'no-store');
+  assert.equal(ok.headers.get('access-control-allow-origin'), frontend);
+  assert.deepEqual(await ok.json(), { nodes: [] });
+
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE'] as const) {
+    const rejected = await fetch(`${gwUrl}/org`, {
+      method,
+      headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+      body: method === 'DELETE' ? undefined : '{}',
+    });
+    assert.equal(rejected.status, 404, method);
+  }
+  assert.equal((await fetch(`${gwUrl}/org/extra`, { headers: { authorization: `Bearer ${jwt}` } })).status, 404);
+
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.method, 'GET');
+  assert.equal(seen[0]!.path, '/org');
+  assert.equal(seen[0]!.headers.get('x-user-id'), 'claire');
+  assert.equal(seen[0]!.headers.get('x-user-role'), 'finance');
+  assert.equal(seen[0]!.headers.get('x-user-email'), 'claire@cortex-demo.fr');
+  assert.equal(seen[0]!.headers.get('authorization'), null);
+});
+
+test('proxy forwards request bodies intact for PATCH /alerts/:id, PUT /processes/:id, and DELETE with optional body', async (t) => {
+  const signing = await generateKeyPair('EdDSA');
+  const jwk = { ...await exportJWK(signing.publicKey), alg: 'EdDSA', kid: 'k' };
+  const authUrl = await listen(t, () => Response.json({ keys: [jwk] }));
+  const seen: Array<{ method: string; path: string; headers: Headers; body: string }> = [];
+  const coreUrl = await listen(t, async (request) => {
+    seen.push({
+      method: request.method,
+      path: new URL(request.url).pathname,
+      headers: request.headers,
+      body: await request.text(),
+    });
+    return Response.json({ ok: true });
+  });
+
+  const env = gatewayEnv.parse({
+    AUTH_SERVICE_URL: authUrl,
+    CORE_SERVICE_URL: coreUrl,
+    BETTER_AUTH_URL: issuer,
+    FRONTEND_URL: frontend,
+  });
+  const gwUrl = await listen(t, createApp(env).fetch);
+
+  const jwt = await new SignJWT({ email: 'Claire@Cortex-Demo.fr', role: 'Finance' })
+    .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
+    .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('claire')
+    .sign(signing.privateKey);
+
+  const patchPayload = JSON.stringify({ read: true });
+  const patchRes = await fetch(`${gwUrl}/alerts/alert-42`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+    body: patchPayload,
+  });
+  assert.equal(patchRes.status, 200);
+
+  const putPayload = JSON.stringify({ title: 'Achats', steps: ['Demande', 'Validation'] });
+  const putRes = await fetch(`${gwUrl}/processes/proc-7`, {
+    method: 'PUT',
+    headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+    body: putPayload,
+  });
+  assert.equal(putRes.status, 200);
+
+  const deletePayload = JSON.stringify({ reason: 'obsolete' });
+  const deleteWithBodyRes = await fetch(`${gwUrl}/processes/proc-7`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+    body: deletePayload,
+  });
+  assert.equal(deleteWithBodyRes.status, 200);
+
+  const deleteNoBodyRes = await fetch(`${gwUrl}/processes/proc-8`, {
+    method: 'DELETE',
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  assert.equal(deleteNoBodyRes.status, 200);
+
+  assert.equal(seen.length, 4);
+
+  assert.equal(seen[0]!.method, 'PATCH');
+  assert.equal(seen[0]!.path, '/alerts/alert-42');
+  assert.equal(seen[0]!.body, patchPayload);
+  assert.equal(seen[0]!.headers.get('content-type'), 'application/json');
+  assert.equal(seen[0]!.headers.get('x-user-id'), 'claire');
+
+  assert.equal(seen[1]!.method, 'PUT');
+  assert.equal(seen[1]!.path, '/processes/proc-7');
+  assert.equal(seen[1]!.body, putPayload);
+  assert.equal(seen[1]!.headers.get('content-type'), 'application/json');
+  assert.equal(seen[1]!.headers.get('x-user-id'), 'claire');
+
+  assert.equal(seen[2]!.method, 'DELETE');
+  assert.equal(seen[2]!.path, '/processes/proc-7');
+  assert.equal(seen[2]!.body, deletePayload);
+  assert.equal(seen[2]!.headers.get('content-type'), 'application/json');
+
+  assert.equal(seen[3]!.method, 'DELETE');
+  assert.equal(seen[3]!.path, '/processes/proc-8');
+  assert.equal(seen[3]!.body, '');
+  assert.equal(seen[3]!.headers.get('content-length'), null);
+});
+
 test('core routes return 503 when CORE_SERVICE_URL is unset', async (t) => {
   const signing = await generateKeyPair('EdDSA');
   const jwk = { ...await exportJWK(signing.publicKey), alg: 'EdDSA', kid: 'k' };
@@ -105,4 +249,60 @@ test('core routes return 503 when CORE_SERVICE_URL is unset', async (t) => {
   const res = await fetch(`${gwUrl}/chat`, { method: 'POST', headers: { authorization: `Bearer ${jwt}` }, body: '{}' });
   assert.equal(res.status, 503);
   assert.deepEqual(await res.json(), { error: 'core_service_unavailable' });
+
+  const orgRes = await fetch(`${gwUrl}/org`, { headers: { authorization: `Bearer ${jwt}` } });
+  assert.equal(orgRes.status, 503);
+  assert.deepEqual(await orgRes.json(), { error: 'core_service_unavailable' });
+});
+
+test('POST /challenge returns 404 and never calls upstream', async (t) => {
+  const signing = await generateKeyPair('EdDSA');
+  const jwk = { ...await exportJWK(signing.publicKey), alg: 'EdDSA', kid: 'k' };
+  const authUrl = await listen(t, () => Response.json({ keys: [jwk] }));
+  let upstreamCalls = 0;
+  const coreUrl = await listen(t, () => {
+    upstreamCalls++;
+    return Response.json({ ok: true });
+  });
+
+  const env = gatewayEnv.parse({
+    AUTH_SERVICE_URL: authUrl,
+    CORE_SERVICE_URL: coreUrl,
+    BETTER_AUTH_URL: issuer,
+    FRONTEND_URL: frontend,
+  });
+  const gwUrl = await listen(t, createApp(env).fetch);
+
+  const jwt = await new SignJWT({ email: 'Claire@Cortex-Demo.fr', role: 'Finance' })
+    .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
+    .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('claire')
+    .sign(signing.privateKey);
+
+  const authed = await fetch(`${gwUrl}/challenge`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ prompt: 'test' }),
+  });
+  assert.equal(authed.status, 404);
+
+  const unauthed = await fetch(`${gwUrl}/challenge`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ prompt: 'test' }),
+  });
+  assert.equal(unauthed.status, 404);
+
+  const directProxy = createCoreProxy(new URL(coreUrl), new URL(issuer));
+  const direct = await directProxy(
+    new Request(`${issuer}/challenge`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: 'test' }),
+    }),
+    '127.0.0.1',
+  );
+  assert.equal(direct.status, 404);
+  assert.deepEqual(await direct.json(), { error: 'not_found' });
+
+  assert.equal(upstreamCalls, 0);
 });

@@ -36,7 +36,7 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Authorization', 'Content-Type'],
   });
-  for (const pattern of ['/api/*', '/chat', '/challenge', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*']) {
+  for (const pattern of ['/api/*', '/chat', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*', '/org']) {
     app.use(pattern, async (c, next) => {
       await next();
       c.header('Cache-Control', 'no-store');
@@ -90,7 +90,7 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     maxSize: 256 * 1024,
     onError: (c) => c.json({ error: 'request_too_large' }, 413),
   });
-  for (const path of ['/chat', '/challenge', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*']) {
+  for (const path of ['/chat', '/insights/*', '/processes', '/processes/*', '/alerts', '/alerts/*', '/org']) {
     app.use(path, coreLimit, auth);
   }
   const forwardCore = (c: Context<IdentityEnv>) => {
@@ -98,12 +98,12 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     return coreProxy(c.req.raw, peerAddress(c), c.get('identityHeaders'));
   };
   app.post('/chat', forwardCore);
-  app.post('/challenge', forwardCore);
   app.on(['GET', 'POST'], '/insights/*', forwardCore);
   app.on(['GET', 'POST', 'PUT', 'DELETE'], '/processes', forwardCore);
   app.on(['GET', 'POST', 'PUT', 'DELETE'], '/processes/*', forwardCore);
   app.on(['GET', 'POST', 'PATCH'], '/alerts', forwardCore);
   app.on(['GET', 'POST', 'PATCH'], '/alerts/*', forwardCore);
+  app.on(['GET'], '/org', forwardCore);
 
   app.onError((_error, c) => {
     console.error('Gateway request failed');

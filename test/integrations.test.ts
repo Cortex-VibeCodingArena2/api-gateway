@@ -82,6 +82,8 @@ test('integration routes require JWT except google callback and reject untrusted
     ['/api/integrations/google/connect', 'POST'],
     ['/api/integrations/google/sync', 'POST'],
     ['/api/integrations/google/disconnect', 'POST'],
+    ['/api/integrations/relevance/pending', 'GET'],
+    ['/api/integrations/relevance/pending/item-1', 'POST'],
   ] as const) {
     const response = await call(path, null, { method, headers: { 'x-user-id': 'alice' } });
     assert.equal(response.status, 401, path);
@@ -153,6 +155,86 @@ test('integration proxy forwards JWT, strips x-user-* and auth cookies, and pres
   assert.equal(seen[2]!.path, '/api/integrations/google/callback');
   assert.equal(seen[2]!.search, '?state=abc&code=123');
   assert.equal(seen[2]!.headers.get('cookie'), 'cortex_google_oauth=nonce123');
+});
+
+test('integration proxy forwards relevance pending GET and POST routes with JWT, strips forged x-user-* headers, and preserves body', async (t) => {
+  const seen: Array<{ method: string; path: string; search: string; body: string; headers: Headers }> = [];
+  const { call, token } = await setup(t, async (request) => {
+    const u = new URL(request.url);
+    seen.push({ method: request.method, path: u.pathname, search: u.search, body: await request.text(), headers: request.headers });
+    return Response.json({ ok: true, path: u.pathname });
+  });
+
+  const unauthList = await call('/api/integrations/relevance/pending', null, {
+    headers: { 'x-user-id': 'mallory', 'x-user-role': 'direction' },
+  });
+  assert.equal(unauthList.status, 401);
+  assert.equal(unauthList.headers.get('www-authenticate'), 'Bearer');
+
+  const unauthAction = await call('/api/integrations/relevance/pending/rel_42-ab', null, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'keep' }),
+    headers: { 'x-user-id': 'mallory', 'x-user-role': 'direction' },
+  });
+  assert.equal(unauthAction.status, 401);
+  assert.equal(unauthAction.headers.get('www-authenticate'), 'Bearer');
+  assert.equal(seen.length, 0);
+
+  const jwt = await token('alice');
+
+  const list = await call('/api/integrations/relevance/pending', null, {
+    headers: {
+      authorization: `Bearer ${jwt}`,
+      cookie: 'better-auth.session_token=secret',
+      'x-user-id': 'mallory',
+      'x-user-role': 'admin',
+      'x-user-email': 'hacker@evil.example',
+    },
+  });
+  assert.equal(list.status, 200);
+  assert.equal(list.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await list.json(), { ok: true, path: '/api/integrations/relevance/pending' });
+
+  const payload = JSON.stringify({ action: 'keep' });
+  const decide = await call('/api/integrations/relevance/pending/rel_42-ab', null, {
+    method: 'POST',
+    body: payload,
+    headers: {
+      authorization: `Bearer ${jwt}`,
+      cookie: 'better-auth.session_token=secret',
+      'x-user-id': 'mallory',
+      'x-user-role': 'admin',
+      'x-user-email': 'hacker@evil.example',
+    },
+  });
+  assert.equal(decide.status, 200);
+  assert.equal(decide.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await decide.json(), { ok: true, path: '/api/integrations/relevance/pending/rel_42-ab' });
+
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0]!.method, 'GET');
+  assert.equal(seen[0]!.path, '/api/integrations/relevance/pending');
+  assert.equal(seen[0]!.headers.get('authorization'), `Bearer ${jwt}`);
+  assert.equal(seen[0]!.headers.get('cookie'), null);
+  assert.equal(seen[0]!.headers.get('x-user-id'), null);
+  assert.equal(seen[0]!.headers.get('x-user-role'), null);
+  assert.equal(seen[0]!.headers.get('x-user-email'), null);
+  assert.equal(seen[0]!.headers.get('x-forwarded-host'), 'localhost:8080');
+  assert.equal(seen[0]!.headers.get('x-forwarded-proto'), 'http');
+  assert.equal(seen[0]!.headers.get('x-forwarded-for'), '127.0.0.1');
+
+  assert.equal(seen[1]!.method, 'POST');
+  assert.equal(seen[1]!.path, '/api/integrations/relevance/pending/rel_42-ab');
+  assert.equal(seen[1]!.body, payload);
+  assert.equal(seen[1]!.headers.get('content-type'), 'application/json');
+  assert.equal(seen[1]!.headers.get('authorization'), `Bearer ${jwt}`);
+  assert.equal(seen[1]!.headers.get('cookie'), null);
+  assert.equal(seen[1]!.headers.get('x-user-id'), null);
+  assert.equal(seen[1]!.headers.get('x-user-role'), null);
+  assert.equal(seen[1]!.headers.get('x-user-email'), null);
+  assert.equal(seen[1]!.headers.get('x-forwarded-host'), 'localhost:8080');
+  assert.equal(seen[1]!.headers.get('x-forwarded-proto'), 'http');
+  assert.equal(seen[1]!.headers.get('x-forwarded-for'), '127.0.0.1');
 });
 
 test('returns 503 when INTEGRATION_SERVICE_URL is unset and 502 when upstream is unreachable', async (t) => {

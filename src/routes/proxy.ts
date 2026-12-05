@@ -42,10 +42,17 @@ export function createServiceProxy({
 
     const timeout = AbortSignal.timeout(timeoutMs);
     try {
+      let body: ArrayBuffer | undefined;
+      if (request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH') {
+        body = await request.arrayBuffer();
+      } else if (request.method === 'DELETE' && request.body !== null) {
+        const buffer = await request.arrayBuffer();
+        if (buffer.byteLength > 0) body = buffer;
+      }
       const upstream = await fetch(target, {
         method: request.method,
         headers,
-        body: request.method === 'POST' ? await request.arrayBuffer() : undefined,
+        body,
         redirect: 'manual',
         signal: AbortSignal.any([timeout, request.signal]),
       });
