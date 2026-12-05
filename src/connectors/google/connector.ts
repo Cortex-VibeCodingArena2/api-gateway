@@ -14,8 +14,15 @@ type Options =
   | { mode: 'live'; api: GoogleApi; encryptionKey: Buffer; now: () => Date }
   | { mode: 'mock'; now: () => Date };
 
-const fetchers = { gmail: fetchGmail, drive: fetchDrive, calendar: fetchCalendar } satisfies Record<GoogleSourceId,
-  (api: GoogleApi, token: string, sinceDays: number, max: number) => Promise<DraftEvent[]>>;
+type Fetcher = (
+  api: GoogleApi,
+  token: string,
+  sinceDays: number,
+  max: number,
+  now: Date,
+) => Promise<DraftEvent[]>;
+
+const fetchers = { gmail: fetchGmail, drive: fetchDrive, calendar: fetchCalendar } satisfies Record<GoogleSourceId, Fetcher>;
 
 export class GoogleConnector implements Connector {
   private readonly accessTokens = new Map<string, { token: string; expiresAt: number }>();
@@ -154,7 +161,7 @@ export class GoogleConnector implements Connector {
     const { token, cached } = await this.accessToken(connection);
     for (const source of authorized) {
       try {
-        const drafts = await fetchers[source](api, token, options.sinceDays, options.maxItemsPerSource);
+        const drafts = await fetchers[source](api, token, options.sinceDays, options.maxItemsPerSource, now);
         result.events.push(...drafts.map((d) => toCanonical(connection.userId, d, now)));
         result.counts[source] = drafts.length;
       } catch (error) {

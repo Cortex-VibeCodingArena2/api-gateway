@@ -18,9 +18,11 @@ export interface DraftEvent {
 
 export function toCanonical(ownerUserId: string, draft: DraftEvent, now: Date): CanonicalEvent {
   const { content, truncated } = clip(draft.content);
+  const parsedDate = new Date(draft.timestamp);
+  const timestamp = Number.isNaN(parsedDate.getTime()) ? now.toISOString() : parsedDate.toISOString();
   return canonicalEvent.parse({
     event_id: stableEventId(GOOGLE_PROVIDER, draft.sourceTool, draft.sourceId, ownerUserId),
-    timestamp: new Date(draft.timestamp).toISOString(),
+    timestamp,
     ingested_at: now.toISOString(),
     connector: GOOGLE_PROVIDER,
     source_tool: draft.sourceTool,

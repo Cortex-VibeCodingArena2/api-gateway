@@ -80,8 +80,14 @@ async function readContent(api: GoogleApi, token: string, file: DriveFile): Prom
   return null;
 }
 
-export async function fetchDrive(api: GoogleApi, token: string, sinceDays: number, max: number): Promise<DraftEvent[]> {
-  const since = new Date(Date.now() - sinceDays * 86_400_000).toISOString();
+export async function fetchDrive(
+  api: GoogleApi,
+  token: string,
+  sinceDays: number,
+  max: number,
+  now = new Date(),
+): Promise<DraftEvent[]> {
+  const since = new Date(now.getTime() - sinceDays * 86_400_000).toISOString();
   const list = await api.json<{ files?: DriveFile[] }>(url(api.endpoints.drive, '/files', {
     pageSize: max,
     orderBy: 'modifiedTime desc',

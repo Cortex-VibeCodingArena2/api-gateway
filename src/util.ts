@@ -19,8 +19,14 @@ export function htmlToText(html: string) {
     .replace(/<br\s*\/?>|<\/(p|div|li|tr|h[1-6])>/gi, '\n')
     .replace(/<[^>]+>/g, ' ')
     .replace(/&(#\d+|#x[\da-f]+|\w+);/gi, (match, code: string) => {
-      if (code.startsWith('#x') || code.startsWith('#X')) return String.fromCodePoint(parseInt(code.slice(2), 16));
-      if (code.startsWith('#')) return String.fromCodePoint(Number(code.slice(1)));
+      if (code.startsWith('#x') || code.startsWith('#X')) {
+        const cp = parseInt(code.slice(2), 16);
+        return cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
+      if (code.startsWith('#')) {
+        const cp = Number(code.slice(1));
+        return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+      }
       return entities[code.toLowerCase()] ?? match;
     })
     .replace(/[ \t]+/g, ' ')

@@ -21,7 +21,7 @@ interface CalendarEvent {
 
 const when = (t?: { dateTime?: string; date?: string }) => t?.dateTime ?? t?.date ?? null;
 
-export function calendarToDraft(event: CalendarEvent): DraftEvent {
+export function calendarToDraft(event: CalendarEvent, now = new Date()): DraftEvent {
   const attendees = (event.attendees ?? []).filter((a) => !a.resource && a.email);
   const start = when(event.start);
   const end = when(event.end);
@@ -37,7 +37,7 @@ export function calendarToDraft(event: CalendarEvent): DraftEvent {
     sourceTool: GOOGLE_SOURCES.calendar.sourceTool,
     sourceId: event.id,
     sourceUrl: event.htmlLink ?? null,
-    timestamp: start ?? new Date().toISOString(),
+    timestamp: start ?? now.toISOString(),
     author: { name: event.organizer?.displayName ?? null, email: event.organizer?.email?.toLowerCase() ?? null },
     title: event.summary ?? null,
     content: lines.filter(Boolean).join('\n'),
@@ -57,14 +57,20 @@ export function calendarToDraft(event: CalendarEvent): DraftEvent {
   };
 }
 
-export async function fetchCalendar(api: GoogleApi, token: string, sinceDays: number, max: number): Promise<DraftEvent[]> {
-  const now = Date.now();
+export async function fetchCalendar(
+  api: GoogleApi,
+  token: string,
+  sinceDays: number,
+  max: number,
+  now = new Date(),
+): Promise<DraftEvent[]> {
+  const nowMs = now.getTime();
   const list = await api.json<{ items?: CalendarEvent[] }>(url(api.endpoints.calendar, '/calendars/primary/events', {
-    timeMin: new Date(now - sinceDays * 86_400_000).toISOString(),
-    timeMax: new Date(now + 30 * 86_400_000).toISOString(),
+    timeMin: new Date(nowMs - sinceDays * 86_400_000).toISOString(),
+    timeMax: new Date(nowMs + 30 * 86_400_000).toISOString(),
     singleEvents: true,
     orderBy: 'startTime',
     maxResults: max,
   }), token);
-  return (list.items ?? []).filter((e) => e.status !== 'cancelled').slice(0, max).map(calendarToDraft);
+  return (list.items ?? []).filter((e) => e.status !== 'cancelled').slice(0, max).map((e) => calendarToDraft(e, now));
 }

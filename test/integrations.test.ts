@@ -7,10 +7,13 @@ import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../src/app.js';
 import { canonicalEvent } from '../src/canonical.js';
 import { googleEndpoints, type GoogleEndpoints } from '../src/connectors/google/api.js';
+import { calendarToDraft } from '../src/connectors/google/calendar.js';
+import { gmailToDraft } from '../src/connectors/google/gmail.js';
 import { createConnectors } from '../src/connectors/registry.js';
 import { decryptSecret, encryptSecret } from '../src/crypto.js';
 import { gatewayEnv } from '../src/env.js';
 import { MemoryStore } from '../src/store/memory.js';
+import { htmlToText } from '../src/util.js';
 
 const issuer = 'http://localhost:8080';
 const frontend = 'http://localhost:5173';
@@ -258,6 +261,36 @@ test('rejects malformed requests', async (t) => {
   assert.equal((await call('/api/integrations/google/sync', 'a', { method: 'POST', body: '{"sinceDays":365}' })).status, 400);
   assert.equal((await call('/api/integrations/events?limit=5000', 'a')).status, 400);
   assert.equal((await call('/api/integrations/google/sync', 'a', { method: 'POST', body: 'x'.repeat(20_000) })).status, 413);
+});
+
+test('htmlToText, gmailToDraft and calendarToDraft handle edge cases safely', () => {
+  assert.equal(htmlToText('<p>Hello &amp; &#65; &#x27; &#99999999; &#xFFFFFF;</p>').trim(), "Hello & A ' &#99999999; &#xFFFFFF;");
+
+  const htmlFallback = gmailToDraft({
+    id: 'm2',
+    threadId: 't2',
+    internalDate: 'not-a-number',
+    payload: {
+      parts: [
+        { mimeType: 'text/plain', body: { data: b64('   \n  ') } },
+        { mimeType: 'text/html', body: { data: b64('<div>Contenu <b>HTML</b></div>') } },
+      ],
+    },
+  }, new Date('2026-12-05T12:00:00.000Z'));
+  assert.equal(htmlFallback.content.trim(), 'Contenu HTML');
+  assert.equal(htmlFallback.timestamp, '2026-12-05T12:00:00.000Z');
+
+  const allDay = calendarToDraft({
+    id: 'e1',
+    summary: 'Congé',
+    visibility: 'confidential',
+    start: { date: '2026-12-10' },
+    end: { date: '2026-12-11' },
+    organizer: { email: 'Alice@Example.com' },
+  });
+  assert.equal(allDay.visibility, 'private');
+  assert.equal(allDay.metadata.all_day, true);
+  assert.deepEqual(allDay.readEmails, ['Alice@Example.com']);
 });
 
 test('live sync refreshes invalidated cached access tokens, handles calendar, and reports 409 on revoked grants', async (t) => {

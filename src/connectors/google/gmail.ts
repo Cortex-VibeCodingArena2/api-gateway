@@ -40,19 +40,21 @@ function attachments(part: Part | undefined, out: string[] = []) {
   return out;
 }
 
-export function gmailToDraft(message: Message): DraftEvent {
+export function gmailToDraft(message: Message, now = new Date()): DraftEvent {
   const headers = new Map((message.payload?.headers ?? []).map((h) => [h.name.toLowerCase(), h.value]));
   const from = parseAddress(headers.get('from'));
   const to = parseAddressList(headers.get('to'));
   const cc = parseAddressList(headers.get('cc'));
   const plain = findBody(message.payload, 'text/plain');
-  const html = plain ? null : findBody(message.payload, 'text/html');
-  const content = plain ?? (html ? htmlToText(html) : message.snippet ?? '');
+  const html = plain?.trim() ? null : findBody(message.payload, 'text/html');
+  const content = (plain?.trim() ? plain : null) ?? (html ? htmlToText(html) : message.snippet ?? '');
+  const ms = message.internalDate ? Number(message.internalDate) : NaN;
+  const timestamp = Number.isFinite(ms) ? new Date(ms).toISOString() : now.toISOString();
   return {
     sourceTool: GOOGLE_SOURCES.gmail.sourceTool,
     sourceId: message.id,
     sourceUrl: `https://mail.google.com/mail/u/0/#all/${encodeURIComponent(message.threadId)}`,
-    timestamp: message.internalDate ? new Date(Number(message.internalDate)).toISOString() : new Date().toISOString(),
+    timestamp,
     author: { name: from.name, email: from.email },
     title: headers.get('subject') ?? null,
     content,
@@ -70,7 +72,13 @@ export function gmailToDraft(message: Message): DraftEvent {
   };
 }
 
-export async function fetchGmail(api: GoogleApi, token: string, sinceDays: number, max: number): Promise<DraftEvent[]> {
+export async function fetchGmail(
+  api: GoogleApi,
+  token: string,
+  sinceDays: number,
+  max: number,
+  now = new Date(),
+): Promise<DraftEvent[]> {
   const base = api.endpoints.gmail;
   const list = await api.json<{ messages?: { id: string }[] }>(url(base, '/users/me/messages', {
     maxResults: max,
@@ -85,5 +93,5 @@ export async function fetchGmail(api: GoogleApi, token: string, sinceDays: numbe
       throw error;
     }
   });
-  return messages.filter((m): m is Message => m !== null).map(gmailToDraft);
+  return messages.filter((m): m is Message => m !== null).map((m) => gmailToDraft(m, now));
 }
