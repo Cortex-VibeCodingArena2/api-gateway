@@ -1,6 +1,6 @@
 import { parseAddress, parseAddressList } from '../../canonical.js';
 import { htmlToText, mapLimit } from '../../util.js';
-import { url, type GoogleApi } from './api.js';
+import { GoogleApiError, url, type GoogleApi } from './api.js';
 import type { DraftEvent } from './event.js';
 import { GOOGLE_SOURCES } from './sources.js';
 
@@ -77,7 +77,13 @@ export async function fetchGmail(api: GoogleApi, token: string, sinceDays: numbe
     q: `newer_than:${sinceDays}d -in:spam -in:trash -category:promotions`,
   }), token);
   const ids = (list.messages ?? []).slice(0, max).map((m) => m.id);
-  const messages = await mapLimit(ids, 5, (id) =>
-    api.json<Message>(url(base, `/users/me/messages/${encodeURIComponent(id)}`, { format: 'full' }), token));
-  return messages.map(gmailToDraft);
+  const messages = await mapLimit(ids, 5, async (id) => {
+    try {
+      return await api.json<Message>(url(base, `/users/me/messages/${encodeURIComponent(id)}`, { format: 'full' }), token);
+    } catch (error) {
+      if (error instanceof GoogleApiError && error.status === 404) return null;
+      throw error;
+    }
+  });
+  return messages.filter((m): m is Message => m !== null).map(gmailToDraft);
 }

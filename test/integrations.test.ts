@@ -62,7 +62,8 @@ function fakeGoogle(hooks: {
     const bearer = authHeader.replace(/^Bearer /, '');
     if (!/^access-[12]$/.test(bearer) || hooks.rejectAccessToken?.(bearer)) return json({ error: {} }, 401);
     if (u.pathname === '/userinfo') return json({ sub: 'g-123', email: 'Alice@Example.com', email_verified: true });
-    if (u.pathname === '/gmail/users/me/messages') return json({ messages: [{ id: 'm1' }] });
+    if (u.pathname === '/gmail/users/me/messages') return json({ messages: [{ id: 'm1' }, { id: 'm-deleted' }] });
+    if (u.pathname === '/gmail/users/me/messages/m-deleted') return json({ error: { status: 'NOT_FOUND' } }, 404);
     if (u.pathname === '/gmail/users/me/messages/m1') {
       return json({
         id: 'm1', threadId: 't1', labelIds: ['INBOX'], internalDate: String(Date.UTC(2026, 11, 4)),
