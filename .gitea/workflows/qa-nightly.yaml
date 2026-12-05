@@ -29,6 +29,8 @@ jobs:
         with:
           sparse-checkout: scripts/ci
           sparse-checkout-cone-mode: false
+      - name: Install Doppler CLI
+        run: bash scripts/ci/install-doppler.sh
       - id: resolve
         env:
           DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
@@ -62,6 +64,8 @@ jobs:
       image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
     env:
       NIGHTLY_TAG: nightly-${{ github.run_id }}-${{ github.run_attempt }}
+    outputs:
+      status: ${{ steps.outcome.outputs.status }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build local image & start ephemeral stack
@@ -78,6 +82,7 @@ jobs:
           "${bru_cmd[@]}" run Health --env local --env-var "baseUrl=${base_url}"
           "${bru_cmd[@]}" run "Auth/Auth OK.bru" --env local --env-var "baseUrl=${base_url}"
       - name: Run OWASP ZAP baseline
+        id: zap
         continue-on-error: true
         run: ZAP_TARGET_URL="${CI_API_URL:?}/healthz" scripts/ci/run-zap-scans.sh
       - if: always()
@@ -87,6 +92,12 @@ jobs:
       - if: always()
         uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
         with: {name: nightly-zap-reports, path: zap-reports/, if-no-files-found: ignore}
+      - name: Record final job status
+        id: outcome
+        if: always()
+        env:
+          CHECK_STATUS: ${{ job.status != 'success' && job.status || steps.zap.outcome || 'failure' }}
+        run: printf 'status=%s\n' "$CHECK_STATUS" >> "$GITHUB_OUTPUT"
 
   notify-discord:
     name: Notify Discord
@@ -96,10 +107,12 @@ jobs:
     runs-on: ubuntu-arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Install Doppler CLI
+        run: bash scripts/ci/install-doppler.sh
       - env:
           DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
           DEPLOY_ENV: QA nocturne
-          CI_CHECK_NIGHTLY_SMOKE_ZAP: "${{ needs.nightly-smoke-and-zap.result }}"
+          CI_CHECK_NIGHTLY_SMOKE_ZAP: "${{ needs.nightly-smoke-and-zap.result != 'success' && needs.nightly-smoke-and-zap.result || needs.nightly-smoke-and-zap.outputs.status || needs.nightly-smoke-and-zap.result }}"
         run: |
           if [ -z "${DOPPLER_TOKEN:-}" ]; then
             echo "DOPPLER_CI_SERVICE_TOKEN unset; skipping Discord notification."
