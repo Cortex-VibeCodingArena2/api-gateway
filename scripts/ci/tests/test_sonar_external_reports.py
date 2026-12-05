@@ -151,3 +151,26 @@ class SonarExternalReportTests(unittest.TestCase):
         result, outputs = self.run_scan("hadolint", [])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs["hadolint.json"], {"rules": [], "issues": []})
+
+    def test_non_json_scanner_output_is_not_leaked_to_findings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(CI_SCRIPTS / "scan-findings.py"),
+                    "semgrep",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "print('SECRET_LEAK_TOKEN=12345')",
+                ],
+                cwd=directory,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            written = (Path(directory) / "ci-findings" / "semgrep.json").read_text(
+                encoding="utf-8"
+            )
+            self.assertNotIn("SECRET_LEAK_TOKEN", written)

@@ -20,7 +20,7 @@ def parse_findings(tool: str, raw_text: str) -> list[dict]:
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError:
-        return [{"tool": tool, "severity": "INFO", "message": raw_text[:500]}]
+        return [{"tool": tool, "severity": "INFO", "message": f"Invalid JSON output from {tool}"}]
 
     if tool == "gitleaks" and isinstance(data, list):
         for item in data:
