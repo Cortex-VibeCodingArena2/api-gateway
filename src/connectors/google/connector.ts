@@ -20,6 +20,7 @@ type Fetcher = (
   sinceDays: number,
   max: number,
   now: Date,
+  signal?: AbortSignal,
 ) => Promise<DraftEvent[]>;
 
 const fetchers = { gmail: fetchGmail, drive: fetchDrive, calendar: fetchCalendar } satisfies Record<GoogleSourceId, Fetcher>;
@@ -107,19 +108,19 @@ export class GoogleConnector implements Connector {
     return GOOGLE_SOURCE_IDS.filter((id) => connection.scopes.includes(GOOGLE_SOURCES[id].scope));
   }
 
-  private async accessToken(connection: Connection): Promise<{ token: string; cached: boolean }> {
+  private async accessToken(connection: Connection, signal?: AbortSignal): Promise<{ token: string; cached: boolean }> {
     const { api, encryptionKey, now } = this.live();
     const cached = this.accessTokens.get(connection.userId);
     if (cached && cached.expiresAt - 60_000 > now().getTime()) return { token: cached.token, cached: true };
     this.accessTokens.delete(connection.userId);
     if (!connection.refreshTokenEnc) throw new ReauthorizationRequiredError();
     const refreshToken = decryptSecret(encryptionKey, connection.refreshTokenEnc, this.sealContext(connection.userId));
-    const tokens = await api.refresh(refreshToken);
+    const tokens = await api.refresh(refreshToken, signal);
     this.accessTokens.set(connection.userId, { token: tokens.access_token, expiresAt: now().getTime() + tokens.expires_in * 1_000 });
     return { token: tokens.access_token, cached: false };
   }
 
-  async sync(connection: Connection, options: SyncOptions): Promise<SyncResult> {
+  async sync(connection: Connection, options: SyncOptions, signal?: AbortSignal): Promise<SyncResult> {
     const now = this.options.now();
     const granted = this.grantedSources(connection);
     const requested = options.sources.filter((s): s is GoogleSourceId => s in GOOGLE_SOURCES);
@@ -138,7 +139,7 @@ export class GoogleConnector implements Connector {
       return result;
     }
 
-    return this.syncLive(connection, requested, granted, options, now, true);
+    return this.syncLive(connection, requested, granted, options, now, signal, true);
   }
 
   private async syncLive(
@@ -147,6 +148,7 @@ export class GoogleConnector implements Connector {
     granted: GoogleSourceId[],
     options: SyncOptions,
     now: Date,
+    signal: AbortSignal | undefined,
     allowRetry: boolean,
   ): Promise<SyncResult> {
     const { api } = this.live();
@@ -158,17 +160,19 @@ export class GoogleConnector implements Connector {
     }
     if (authorized.length === 0) return result;
 
-    const { token, cached } = await this.accessToken(connection);
+    const { token, cached } = await this.accessToken(connection, signal);
     for (const source of authorized) {
+      signal?.throwIfAborted();
       try {
-        const drafts = await fetchers[source](api, token, options.sinceDays, options.maxItemsPerSource, now);
+        const drafts = await fetchers[source](api, token, options.sinceDays, options.maxItemsPerSource, now, signal);
         result.events.push(...drafts.map((d) => toCanonical(connection.userId, d, now)));
         result.counts[source] = drafts.length;
       } catch (error) {
+        if (signal?.aborted) throw signal.reason;
         if (error instanceof ReauthorizationRequiredError) {
           this.accessTokens.delete(connection.userId);
           if (cached && allowRetry) {
-            return this.syncLive(connection, requested, granted, options, now, false);
+            return this.syncLive(connection, requested, granted, options, now, signal, false);
           }
           throw error;
         }

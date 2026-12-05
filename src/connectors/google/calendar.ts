@@ -63,6 +63,7 @@ export async function fetchCalendar(
   sinceDays: number,
   max: number,
   now = new Date(),
+  signal?: AbortSignal,
 ): Promise<DraftEvent[]> {
   const nowMs = now.getTime();
   const list = await api.json<{ items?: CalendarEvent[] }>(url(api.endpoints.calendar, '/calendars/primary/events', {
@@ -71,6 +72,6 @@ export async function fetchCalendar(
     singleEvents: true,
     orderBy: 'startTime',
     maxResults: max,
-  }), token);
+  }), token, signal);
   return (list.items ?? []).filter((e) => e.status !== 'cancelled').slice(0, max).map((e) => calendarToDraft(e, now));
 }

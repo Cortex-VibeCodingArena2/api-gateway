@@ -38,5 +38,5 @@ export class ReauthorizationRequiredError extends Error {
 
 export interface Connector {
   info(): ConnectorInfo;
-  sync(connection: Connection, options: SyncOptions): Promise<SyncResult>;
+  sync(connection: Connection, options: SyncOptions, signal?: AbortSignal): Promise<SyncResult>;
 }

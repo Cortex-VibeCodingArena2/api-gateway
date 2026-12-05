@@ -78,16 +78,17 @@ export async function fetchGmail(
   sinceDays: number,
   max: number,
   now = new Date(),
+  signal?: AbortSignal,
 ): Promise<DraftEvent[]> {
   const base = api.endpoints.gmail;
   const list = await api.json<{ messages?: { id: string }[] }>(url(base, '/users/me/messages', {
     maxResults: max,
     q: `newer_than:${sinceDays}d -in:spam -in:trash -category:promotions`,
-  }), token);
+  }), token, signal);
   const ids = (list.messages ?? []).slice(0, max).map((m) => m.id);
   const messages = await mapLimit(ids, 5, async (id) => {
     try {
-      return await api.json<Message>(url(base, `/users/me/messages/${encodeURIComponent(id)}`, { format: 'full' }), token);
+      return await api.json<Message>(url(base, `/users/me/messages/${encodeURIComponent(id)}`, { format: 'full' }), token, signal);
     } catch (error) {
       if (error instanceof GoogleApiError && error.status === 404) return null;
       throw error;
