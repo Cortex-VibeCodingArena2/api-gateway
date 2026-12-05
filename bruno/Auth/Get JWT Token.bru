@@ -1,0 +1,35 @@
+meta {
+  name: Get JWT Token
+  type: http
+  seq: 5
+}
+
+get {
+  url: {{baseUrl}}/api/auth/token
+  body: none
+  auth: none
+}
+
+script:pre-request {
+  const raw = bru.getEnvVar("sessionCookie");
+  if (raw) {
+    const baseUrl = bru.getEnvVar("baseUrl") || "";
+    const defaultName = baseUrl.startsWith("https://")
+      ? "__Secure-better-auth.session_token"
+      : "better-auth.session_token";
+    const cookie = raw.includes("=") ? raw : `${defaultName}=${raw}`;
+    const existing = req.getHeader("Cookie");
+    req.setHeader("Cookie", existing ? `${existing}; ${cookie}` : cookie);
+  }
+}
+
+script:post-response {
+  if (res.status === 200 && res.body && res.body.token) {
+    bru.setEnvVar("jwtToken", res.body.token);
+  }
+}
+
+docs {
+  Échange le cookie de session Better Auth (`sessionCookie`) contre un JWT signé en EdDSA (valide 5 minutes).
+  Enregistre automatiquement le token dans la variable d'environnement `jwtToken` si la réponse est 200.
+}

@@ -1,0 +1,29 @@
+meta {
+  name: Get Session
+  type: http
+  seq: 4
+}
+
+get {
+  url: {{baseUrl}}/api/auth/get-session
+  body: none
+  auth: none
+}
+
+script:pre-request {
+  const raw = bru.getEnvVar("sessionCookie");
+  if (raw) {
+    const baseUrl = bru.getEnvVar("baseUrl") || "";
+    const defaultName = baseUrl.startsWith("https://")
+      ? "__Secure-better-auth.session_token"
+      : "better-auth.session_token";
+    const cookie = raw.includes("=") ? raw : `${defaultName}=${raw}`;
+    const existing = req.getHeader("Cookie");
+    req.setHeader("Cookie", existing ? `${existing}; ${cookie}` : cookie);
+  }
+}
+
+docs {
+  Retourne la session active et l'utilisateur associé au cookie de session Better Auth (ou null si non connecté).
+  Renseignez la variable secrète `sessionCookie` (valeur du cookie `better-auth.session_token` récupérée depuis le navigateur après connexion Google) ou utilisez le cookie jar de Bruno.
+}

@@ -1,0 +1,39 @@
+meta {
+  name: Sign Out
+  type: http
+  seq: 6
+}
+
+post {
+  url: {{baseUrl}}/api/auth/sign-out
+  body: json
+  auth: none
+}
+
+headers {
+  Origin: {{frontendUrl}}
+  Content-Type: application/json
+}
+
+body:json {
+  {}
+}
+
+script:pre-request {
+  const raw = bru.getEnvVar("sessionCookie");
+  if (raw) {
+    const baseUrl = bru.getEnvVar("baseUrl") || "";
+    const defaultName = baseUrl.startsWith("https://")
+      ? "__Secure-better-auth.session_token"
+      : "better-auth.session_token";
+    const cookie = raw.includes("=") ? raw : `${defaultName}=${raw}`;
+    const existing = req.getHeader("Cookie");
+    req.setHeader("Cookie", existing ? `${existing}; ${cookie}` : cookie);
+  }
+}
+
+docs {
+  Révoque la session Better Auth associée au cookie courant (`sessionCookie` ou cookie jar).
+  Le header Origin doit correspondre à BETTER_AUTH_URL ou FRONTEND_URL.
+  Note : un JWT déjà émis reste valide jusqu'à son expiration (5 minutes).
+}

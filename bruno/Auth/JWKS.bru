@@ -1,0 +1,15 @@
+meta {
+  name: JWKS
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/api/auth/jwks
+  body: none
+  auth: none
+}
+
+docs {
+  Retourne les clés publiques JWKS (EdDSA / Ed25519) utilisées pour vérifier les JWT émis par Better Auth.
+}

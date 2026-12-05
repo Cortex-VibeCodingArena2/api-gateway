@@ -1,0 +1,15 @@
+meta {
+  name: Readyz
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/readyz
+  body: none
+  auth: none
+}
+
+docs {
+  Readiness probe de l'API Gateway. Vérifie que la gateway n'est pas en arrêt gracieux et que authentication-service répond 200 sur /readyz (PostgreSQL joignable).
+}

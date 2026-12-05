@@ -1,0 +1,20 @@
+meta {
+  name: Get Me
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/me
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+docs {
+  Route protégée par le middleware `requireAuth` de l'API Gateway.
+  Vérifie le JWT Bearer localement via le JWKS en cache (EdDSA, issuer, audience, exp <= 5m) et retourne `{"id": "..."}`.
+}

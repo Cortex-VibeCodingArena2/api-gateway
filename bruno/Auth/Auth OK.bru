@@ -1,0 +1,15 @@
+meta {
+  name: Auth OK
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/auth/ok
+  body: none
+  auth: none
+}
+
+docs {
+  Endpoint de santé Better Auth relayé par l'API Gateway. Retourne {"ok":true} si le service d'authentification répond.
+}

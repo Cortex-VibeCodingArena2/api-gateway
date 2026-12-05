@@ -1,0 +1,32 @@
+meta {
+  name: Google Sign-In
+  type: http
+  seq: 3
+}
+
+post {
+  url: {{baseUrl}}/api/auth/sign-in/social
+  body: json
+  auth: none
+}
+
+headers {
+  Origin: {{frontendUrl}}
+  Content-Type: application/json
+}
+
+body:json {
+  {
+    "provider": "google",
+    "callbackURL": "{{frontendUrl}}/",
+    "disableRedirect": true
+  }
+}
+
+docs {
+  Démarre le flux OAuth2 Google (PKCE) via Better Auth et retourne 200 OK avec `{"url": "...", "redirect": false}` ainsi que le cookie signé `better-auth.state` dans `Set-Cookie`.
+  Le header `Origin` doit correspondre à `BETTER_AUTH_URL` ou `FRONTEND_URL`.
+
+  Important : Bruno reçoit le cookie `better-auth.state`, pas votre navigateur. Ouvrir l'URL retournée directement dans un navigateur externe échouera sur `/api/auth/callback/google` (`state_mismatch`), car le navigateur n'aura pas ce cookie d'état.
+  Pour obtenir une session utilisable dans Bruno, effectuez la connexion Google depuis le navigateur (via `{{frontendUrl}}`), puis copiez le cookie `better-auth.session_token` dans la variable d'environnement secrète `sessionCookie`.
+}
