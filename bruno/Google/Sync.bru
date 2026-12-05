@@ -1,0 +1,29 @@
+meta {
+  name: Sync
+  type: http
+  seq: 4
+}
+
+post {
+  url: {{baseUrl}}/api/integrations/google/sync
+  body: json
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+body:json {
+  {
+    "sources": ["gmail", "drive", "calendar"],
+    "sinceDays": 14,
+    "maxItemsPerSource": 25
+  }
+}
+
+docs {
+  Importe les éléments récents et les normalise au format canonique (upsert, sans doublon).
+  `sinceDays` 1–90 (défaut 14), `maxItemsPerSource` 1–100 (défaut 25).
+  Réponse : `{synced, counts, errors, lastSyncAt}`. 409 `not_connected`, `sync_in_progress` ou `reauthorization_required`.
+}

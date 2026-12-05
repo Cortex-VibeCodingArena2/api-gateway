@@ -1,0 +1,20 @@
+meta {
+  name: Disconnect
+  type: http
+  seq: 5
+}
+
+post {
+  url: {{baseUrl}}/api/integrations/google/disconnect
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+docs {
+  Révoque l'accès chez Google, supprime la connexion et tous les events importés (droit à l'effacement).
+  Réponse : `{connected: false, revoked, deletedEvents}`.
+}

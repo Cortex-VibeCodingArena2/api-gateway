@@ -1,0 +1,19 @@
+meta {
+  name: Status
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/integrations/google/status
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+docs {
+  État de la connexion Google : `connected`, `mode`, `email`, `sources` accordées, `connectedAt`, `lastSyncAt`.
+}
