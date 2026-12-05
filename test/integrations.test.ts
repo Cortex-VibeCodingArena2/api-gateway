@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import { createHash, randomBytes } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
+import { test, type TestContext } from 'node:test';
+import { serve } from '@hono/node-server';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { createApp } from '../src/app.js';
+import { canonicalEvent } from '../src/canonical.js';
+import { googleEndpoints, type GoogleEndpoints } from '../src/connectors/google/api.js';
+import { createConnectors } from '../src/connectors/registry.js';
+import { decryptSecret, encryptSecret } from '../src/crypto.js';
+import { gatewayEnv } from '../src/env.js';
+import { MemoryStore } from '../src/store/memory.js';
+
+const issuer = 'http://localhost:8080';
+const frontend = 'http://localhost:5173';
+const audience = 'cortex-api';
+const key = randomBytes(32);
+
+type Handler = Parameters<typeof serve>[0]['fetch'];
+
+async function listen(t: TestContext, fetch: Handler) {
+  const server = serve({ fetch, hostname: '127.0.0.1', port: 0 });
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  await new Promise<void>((resolve, reject) => server.once('listening', resolve).once('error', reject));
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+const b64 = (s: string) => Buffer.from(s).toString('base64url');
+
+/** Fake Google: OAuth (with PKCE check), userinfo, Gmail, Drive, Calendar, revoke. */
+function fakeGoogle() {
+  const seen = { challenge: '', revoked: [] as string[], refreshes: 0 };
+  const handler: Handler = async (request) => {
+    const u = new URL(request.url);
+    const json = (body: unknown, status = 200) => Response.json(body, { status });
+    if (u.pathname === '/token') {
+      const form = new URLSearchParams(await request.text());
+      if (form.get('grant_type') === 'authorization_code') {
+        const verifier = form.get('code_verifier') ?? '';
+        const challenge = createHash('sha256').update(verifier).digest('base64url');
+        if (form.get('code') !== 'good-code' || challenge !== seen.challenge) return json({ error: 'invalid_grant' }, 400);
+        return json({
+          access_token: 'access-1', expires_in: 3600, refresh_token: 'refresh-secret',
+          scope: 'openid email https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/drive.readonly',
+        });
+      }
+      seen.refreshes++;
+      return form.get('refresh_token') === 'refresh-secret'
+        ? json({ access_token: 'access-2', expires_in: 3600 })
+        : json({ error: 'invalid_grant' }, 400);
+    }
+    if (u.pathname === '/revoke') {
+      seen.revoked.push(new URLSearchParams(await request.text()).get('token') ?? '');
+      return new Response(null);
+    }
+    if (!/^Bearer access-[12]$/.test(request.headers.get('authorization') ?? '')) return json({ error: {} }, 401);
+    if (u.pathname === '/userinfo') return json({ sub: 'g-123', email: 'Alice@Example.com', email_verified: true });
+    if (u.pathname === '/gmail/users/me/messages') return json({ messages: [{ id: 'm1' }] });
+    if (u.pathname === '/gmail/users/me/messages/m1') {
+      return json({
+        id: 'm1', threadId: 't1', labelIds: ['INBOX'], internalDate: String(Date.UTC(2026, 11, 4)),
+        payload: {
+          mimeType: 'multipart/alternative',
+          headers: [
+            { name: 'From', value: 'Bob Martin <bob@example.com>' },
+            { name: 'To', value: 'alice@example.com, "Carol, C" <carol@example.com>' },
+            { name: 'Subject', value: 'Budget Q1' },
+          ],
+          parts: [
+            { mimeType: 'text/html', body: { data: b64('<p>HTML</p>') } },
+            { mimeType: 'text/plain', body: { data: b64('Le budget est validé.') } },
+          ],
+        },
+      });
+    }
+    if (u.pathname === '/drive/files') {
+      return json({
+        files: [{
+          id: 'd1', name: 'Roadmap', mimeType: 'application/vnd.google-apps.document', modifiedTime: '2026-12-03T10:00:00Z',
+          webViewLink: 'https://docs.google.com/document/d/d1', owners: [{ displayName: 'Sarah', emailAddress: 'sarah@example.com' }],
+          permissions: [{ type: 'domain', role: 'reader', domain: 'example.com' }, { type: 'user', role: 'writer', emailAddress: 'bob@example.com' }],
+        }],
+      });
+    }
+    if (u.pathname === '/drive/files/d1/export') return new Response('x'.repeat(9_000), { headers: { 'content-type': 'text/plain' } });
+    return json({ error: { status: 'NOT_FOUND' } }, 404);
+  };
+  return { seen, handler };
+}
+
+async function setup(t: TestContext, mode: 'live' | 'mock') {
+  const signing = await generateKeyPair('EdDSA');
+  const jwk = { ...await exportJWK(signing.publicKey), alg: 'EdDSA', kid: 'k' };
+  const authUrl = await listen(t, () => Response.json({ keys: [jwk] }));
+  const google = fakeGoogle();
+  const googleUrl = await listen(t, google.handler);
+  const endpoints: GoogleEndpoints = {
+    ...googleEndpoints,
+    authorize: 'https://accounts.google.com/o/oauth2/v2/auth',
+    token: `${googleUrl}/token`, revoke: `${googleUrl}/revoke`, userinfo: `${googleUrl}/userinfo`,
+    gmail: `${googleUrl}/gmail`, drive: `${googleUrl}/drive`, calendar: `${googleUrl}/calendar`,
+  };
+  const env = gatewayEnv.parse({
+    AUTH_SERVICE_URL: authUrl, BETTER_AUTH_URL: issuer, FRONTEND_URL: frontend, STORE: 'memory', GOOGLE_MODE: mode,
+    ...(mode === 'live' ? {
+      GOOGLE_CLIENT_ID: 'client', GOOGLE_CLIENT_SECRET: 'secret',
+      GOOGLE_REDIRECT_URI: 'http://localhost:8080/api/integrations/google/callback',
+      TOKEN_ENCRYPTION_KEY: key.toString('base64'),
+    } : {}),
+  });
+  const store = new MemoryStore();
+  const now = () => new Date();
+  const url = await listen(t, createApp(env, () => false, { store, connectors: createConnectors(env, now, endpoints), now }).fetch);
+  const token = (sub: string) => new SignJWT({}).setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
+    .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject(sub).sign(signing.privateKey);
+  const call = async (path: string, sub: string | null, init: RequestInit = {}) => fetch(url + path, {
+    ...init, redirect: 'manual',
+    headers: { ...(sub ? { authorization: `Bearer ${await token(sub)}` } : {}), 'content-type': 'application/json', ...init.headers },
+  });
+  return { call, store, google };
+}
+
+test('encryption is authenticated and bound to its owner', () => {
+  const sealed = encryptSecret(key, 'refresh-secret', 'alice:google');
+  assert.equal(decryptSecret(key, sealed, 'alice:google'), 'refresh-secret');
+  assert.ok(!sealed.includes('refresh-secret'));
+  assert.throws(() => decryptSecret(key, sealed, 'mallory:google'));
+  assert.throws(() => decryptSecret(randomBytes(32), sealed, 'alice:google'));
+});
+
+test('live mode requires Google credentials and an encryption key', () => {
+  const result = gatewayEnv.safeParse({ AUTH_SERVICE_URL: 'http://auth:3001', BETTER_AUTH_URL: issuer, FRONTEND_URL: frontend, STORE: 'memory', GOOGLE_MODE: 'live' });
+  assert.equal(result.success, false);
+});
+
+test('every route except probes and the OAuth callback requires a valid JWT', async (t) => {
+  const { call } = await setup(t, 'mock');
+  assert.equal((await call('/healthz', null)).status, 200);
+  assert.equal((await call('/readyz', null)).status, 200);
+  for (const [path, method] of [['/api/integrations/connectors', 'GET'], ['/api/integrations/events', 'GET'],
+    ['/api/integrations/google/status', 'GET'], ['/api/integrations/google/connect', 'POST'],
+    ['/api/integrations/google/sync', 'POST'], ['/api/integrations/google/disconnect', 'POST']] as const) {
+    const response = await call(path, null, { method, headers: { 'x-user-id': 'alice' } });
+    assert.equal(response.status, 401, path);
+  }
+});
+
+test('live OAuth flow: PKCE, browser binding, encrypted refresh token, sync to canonical events', async (t) => {
+  const { call, store, google } = await setup(t, 'live');
+  const connect = await call('/api/integrations/google/connect', 'alice', { method: 'POST', body: JSON.stringify({ sources: ['gmail', 'drive', 'calendar'] }) });
+  assert.equal(connect.status, 200);
+  const { url } = await connect.json() as { url: string };
+  const authorize = new URL(url);
+  assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
+  assert.equal(authorize.searchParams.get('access_type'), 'offline');
+  assert.match(authorize.searchParams.get('scope') ?? '', /gmail\.readonly.*drive\.readonly.*calendar\.readonly/);
+  const state = authorize.searchParams.get('state')!;
+  google.seen.challenge = authorize.searchParams.get('code_challenge')!;
+  const cookie = connect.headers.getSetCookie()[0]!;
+  assert.match(cookie, /HttpOnly/);
+  assert.match(cookie, /Path=\/api\/integrations\/google\/callback/);
+  const browserCookie = cookie.split(';')[0]!;
+
+  // A different browser (no cookie) cannot complete Alice's flow, and the state is burnt.
+  const stolen = await call(`/api/integrations/google/callback?state=${state}&code=good-code`, null);
+  assert.equal(stolen.status, 302);
+  assert.match(stolen.headers.get('location')!, /status=error&reason=browser_mismatch/);
+  assert.equal(await store.getConnection('alice', 'google'), null);
+
+  // Fresh flow from the right browser succeeds.
+  const again = await call('/api/integrations/google/connect', 'alice', { method: 'POST' });
+  const url2 = new URL((await again.json() as { url: string }).url);
+  google.seen.challenge = url2.searchParams.get('code_challenge')!;
+  const cookie2 = again.headers.getSetCookie()[0]!.split(';')[0]!;
+  const callback = await call(`/api/integrations/google/callback?state=${url2.searchParams.get('state')}&code=good-code`, null, { headers: { cookie: cookie2 } });
+  assert.equal(callback.headers.get('location'), `${frontend}/integrations?provider=google&status=connected`);
+  const replay = await call(`/api/integrations/google/callback?state=${url2.searchParams.get('state')}&code=good-code`, null, { headers: { cookie: cookie2 } });
+  assert.match(replay.headers.get('location')!, /reason=invalid_state/);
+  assert.ok(browserCookie);
+
+  const connection = (await store.getConnection('alice', 'google'))!;
+  assert.equal(connection.email, 'alice@example.com');
+  assert.ok(connection.refreshTokenEnc && !connection.refreshTokenEnc.includes('refresh-secret'));
+
+  const status = await (await call('/api/integrations/google/status', 'alice')).json() as { connected: boolean; sources: string[] };
+  assert.deepEqual(status.sources, ['gmail', 'drive']);
+
+  const sync = await call('/api/integrations/google/sync', 'alice', { method: 'POST', body: '{}' });
+  assert.equal(sync.status, 200);
+  const result = await sync.json() as { synced: number; counts: Record<string, number>; errors: Record<string, string> };
+  assert.equal(result.synced, 2);
+  assert.deepEqual(result.counts, { gmail: 1, drive: 1 });
+  assert.deepEqual(result.errors, { calendar: 'scope_not_granted' });
+
+  const { events } = await (await call('/api/integrations/events', 'alice')).json() as { events: unknown[] };
+  assert.equal(events.length, 2);
+  for (const e of events) canonicalEvent.parse(e);
+  const mail = canonicalEvent.parse(events.find((e) => (e as { source_tool: string }).source_tool === 'gmail'));
+  assert.equal(mail.content, 'Le budget est validé.');
+  assert.equal(mail.author.email, 'bob@example.com');
+  assert.equal(mail.permissions.visibility, 'private');
+  assert.deepEqual(mail.permissions.read_users, ['alice']);
+  assert.deepEqual(mail.permissions.read_emails, ['alice@example.com', 'bob@example.com', 'carol@example.com']);
+  const doc = canonicalEvent.parse(events.find((e) => (e as { source_tool: string }).source_tool === 'google_drive'));
+  assert.equal(doc.permissions.visibility, 'domain');
+  assert.equal(doc.content.length, 8_000);
+  assert.equal(doc.metadata.truncated, true);
+
+  // Re-sync is idempotent and another user sees nothing.
+  await call('/api/integrations/google/sync', 'alice', { method: 'POST', body: '{}' });
+  assert.equal(((await (await call('/api/integrations/events', 'alice')).json()) as { count: number }).count, 2);
+  assert.equal(((await (await call('/api/integrations/events', 'bob')).json()) as { count: number }).count, 0);
+
+  const disconnect = await (await call('/api/integrations/google/disconnect', 'alice', { method: 'POST' })).json();
+  assert.deepEqual(disconnect, { connected: false, revoked: true, deletedEvents: 2 });
+  assert.deepEqual(google.seen.revoked, ['refresh-secret']);
+  assert.equal(await store.getConnection('alice', 'google'), null);
+});
+
+test('mock mode connects without Google and seeds the demo dataset', async (t) => {
+  const { call } = await setup(t, 'mock');
+  const connect = await (await call('/api/integrations/google/connect', 'demo', { method: 'POST' })).json() as { mode: string; connected: boolean };
+  assert.deepEqual([connect.mode, connect.connected], ['mock', true]);
+  const sync = await (await call('/api/integrations/google/sync', 'demo', { method: 'POST', body: JSON.stringify({ sources: ['drive', 'calendar'] }) })).json() as { counts: Record<string, number> };
+  assert.deepEqual(sync.counts, { drive: 5, calendar: 3 });
+  const { events } = await (await call('/api/integrations/events?source=google_drive&limit=10', 'demo')).json() as { events: unknown[] };
+  assert.equal(events.length, 5);
+  for (const e of events) canonicalEvent.parse(e);
+});
+
+test('rejects malformed requests', async (t) => {
+  const { call } = await setup(t, 'mock');
+  assert.equal((await call('/api/integrations/google/connect', 'a', { method: 'POST', body: '{"sources":["slack"]}' })).status, 400);
+  assert.equal((await call('/api/integrations/google/connect', 'a', { method: 'POST', body: '{bad' })).status, 400);
+  assert.equal((await call('/api/integrations/google/sync', 'a', { method: 'POST', body: '{}' })).status, 409);
+  await call('/api/integrations/google/connect', 'a', { method: 'POST' });
+  assert.equal((await call('/api/integrations/google/sync', 'a', { method: 'POST', body: '{"sinceDays":365}' })).status, 400);
+  assert.equal((await call('/api/integrations/events?limit=5000', 'a')).status, 400);
+  assert.equal((await call('/api/integrations/google/sync', 'a', { method: 'POST', body: 'x'.repeat(20_000) })).status, 413);
+});

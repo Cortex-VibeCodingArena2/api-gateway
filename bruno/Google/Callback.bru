@@ -1,0 +1,21 @@
+meta {
+  name: Callback
+  type: http
+  seq: 3
+}
+
+get {
+  url: {{baseUrl}}/api/integrations/google/callback?state=&code=
+  body: none
+  auth: none
+}
+
+params:query {
+  state: 
+  code: 
+}
+
+docs {
+  Redirection OAuth appelée par Google (pas par le client). Vérifie le `state` (usage unique, 10 min) et le cookie navigateur, échange le `code` (PKCE), chiffre le refresh token (AES-256-GCM) puis redirige vers `{{frontendUrl}}/integrations?provider=google&status=connected|error&reason=...`.
+  Appelée à la main, elle doit rediriger avec `reason=invalid_state`.
+}

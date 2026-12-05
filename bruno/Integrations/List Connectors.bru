@@ -1,0 +1,19 @@
+meta {
+  name: List Connectors
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{baseUrl}}/api/integrations/connectors
+  body: none
+  auth: bearer
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+docs {
+  Liste les connecteurs disponibles (Google : Gmail, Drive, Calendar), leur mode (`live`/`mock`) et l'état de connexion de l'utilisateur du JWT.
+}

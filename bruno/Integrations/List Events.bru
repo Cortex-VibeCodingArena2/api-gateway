@@ -1,0 +1,26 @@
+meta {
+  name: List Events
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{baseUrl}}/api/integrations/events?connector=google&limit=50
+  body: none
+  auth: bearer
+}
+
+params:query {
+  connector: google
+  limit: 50
+  ~source: gmail
+}
+
+auth:bearer {
+  token: {{jwtToken}}
+}
+
+docs {
+  Retourne les events canoniques importés pour l'utilisateur du JWT (`event_id`, `timestamp`, `source_tool`, `source_url`, `author`, `content`, `permissions`, `metadata`).
+  Filtres : `connector`, `source` (`gmail` | `drive` | `calendar`), `limit` (max 200).
+}

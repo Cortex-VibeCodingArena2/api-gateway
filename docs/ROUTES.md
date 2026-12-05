@@ -125,6 +125,22 @@ Une collection **Bruno** prête à l’emploi est disponible dans [`api-gateway/
 
 ---
 
+## 4. Intégrations Google (`/api/integrations/*`)
+
+Toutes les routes exigent `Authorization: Bearer <jwt>`, sauf le callback OAuth (appelé par Google, protégé par `state` à usage unique + cookie HttpOnly `cortex_google_oauth`). Corps limité à 16 Ko.
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| `GET` | `/api/integrations/connectors` | Liste des connecteurs et statut de connexion de l'utilisateur |
+| `GET` | `/api/integrations/events?connector&source&limit≤200` | Événements au format canonique |
+| `GET` | `/api/integrations/google/status` | État de la connexion Google |
+| `POST` | `/api/integrations/google/connect` `{sources}` | `mock` : connecte direct ; `live` : renvoie l'URL OAuth (PKCE S256, scopes `*.readonly`) |
+| `GET` | `/api/integrations/google/callback` | Retour Google → redirige vers `FRONTEND_URL/integrations?provider=google&status=connected\|error&reason=` |
+| `POST` | `/api/integrations/google/sync` `{sources, sinceDays≤90, maxItemsPerSource≤100}` | Synchronise Gmail / Drive / Calendar |
+| `POST` | `/api/integrations/google/disconnect` | Révoque le token et supprime les données |
+
+Variables : `GOOGLE_MODE` (`mock` par défaut, `live` exige `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `TOKEN_ENCRYPTION_KEY` 32 octets base64), `STORE` (`memory` par défaut, `postgres` exige `DATABASE_URL` ; migrations : `npm run db:generate` / `npm run db:migrate`). Le refresh token est chiffré AES-256-GCM et lié au `userId`. En `STORE=postgres`, `/readyz` vérifie aussi la base.
+
 ## Récapitulatif des codes d’erreur Gateway
 
 | Code | Corps JSON | Cause |

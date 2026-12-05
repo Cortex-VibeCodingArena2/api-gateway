@@ -1,7 +1,7 @@
 import type { MiddlewareHandler } from 'hono';
 import { createRemoteJWKSet, errors, jwtVerify } from 'jose';
 
-export type IdentityEnv = { Variables: { identityHeaders: Headers } };
+export type IdentityEnv = { Variables: { identityHeaders: Headers; userId: string } };
 
 export function requireAuth(serviceOrigin: URL, issuer: string, audience: string): MiddlewareHandler<IdentityEnv> {
   const jwks = createRemoteJWKSet(new URL('/api/auth/jwks', serviceOrigin), { timeoutDuration: 2_000 });
@@ -26,6 +26,7 @@ export function requireAuth(serviceOrigin: URL, issuer: string, audience: string
       if (!payload.sub || !/^[a-zA-Z0-9_-]{1,128}$/.test(payload.sub)) return unauthorized();
       // A fresh object: no incoming x-user-* headers can become trusted identity.
       c.set('identityHeaders', new Headers({ 'x-user-id': payload.sub }));
+      c.set('userId', payload.sub);
     } catch (error) {
       if (!(error instanceof errors.JOSEError) || error instanceof errors.JWKSTimeout || error.code === 'ERR_JOSE_GENERIC') {
         return c.json({ error: 'auth_service_unavailable' }, 503);
