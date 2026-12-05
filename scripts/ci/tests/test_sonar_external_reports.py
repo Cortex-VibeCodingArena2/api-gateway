@@ -162,7 +162,7 @@ class SonarExternalReportTests(unittest.TestCase):
                     "--",
                     sys.executable,
                     "-c",
-                    "print('SECRET_LEAK_TOKEN=12345')",
+                    "import sys; sys.stderr.write('STDERR_SECRET=abcd\\n'); print('SECRET_LEAK_TOKEN=12345')",
                 ],
                 cwd=directory,
                 capture_output=True,
@@ -170,6 +170,7 @@ class SonarExternalReportTests(unittest.TestCase):
                 check=False,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertNotIn("STDERR_SECRET", result.stderr)
             written = (Path(directory) / "ci-findings" / "semgrep.json").read_text(
                 encoding="utf-8"
             )

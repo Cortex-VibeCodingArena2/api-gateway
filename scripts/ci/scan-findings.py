@@ -182,7 +182,13 @@ def main() -> int:
         exit_code = proc.returncode
         raw_output = proc.stdout
         if proc.stderr:
-            sys.stderr.write(proc.stderr)
+            if args.tool in ("semgrep", "gitleaks"):
+                print(
+                    f"[scan-findings] {args.tool} stderr suppressed ({len(proc.stderr)} bytes).",
+                    file=sys.stderr,
+                )
+            else:
+                sys.stderr.write(proc.stderr)
 
     if args.report:
         try:
