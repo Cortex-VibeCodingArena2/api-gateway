@@ -11,3 +11,5 @@ sbom/
 ci-digests/
 .env.ci
 .ci-stack.log
+__pycache__/
+*.py[cod]
