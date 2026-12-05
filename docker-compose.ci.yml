@@ -1,0 +1,44 @@
+# Requires Docker Compose 2.24.4+
+services:
+  auth-mock:
+    image: node:22.23.4-alpine@sha256:0e1754758c2df4cfa3e68d59e2e1b7374bb7fd9ea6328eaaacf15cc934af8202
+    command:
+      - node
+      - -e
+      - |
+        const http = require('node:http');
+        http.createServer((req, res) => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          if (req.url === '/readyz') return res.end('{"status":"ready"}');
+          if (req.url === '/api/auth/ok') return res.end('{"ok":true}');
+          res.end('{"status":"ok"}');
+        }).listen(3001, '0.0.0.0');
+    networks: [cortex_gw_private]
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3001/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+  api-gateway:
+    image: ${GATEWAY_IMAGE:?GATEWAY_IMAGE is required}
+    environment:
+      AUTH_SERVICE_URL: http://auth-mock:3001
+      BETTER_AUTH_URL: ${BETTER_AUTH_URL:-http://127.0.0.1:8080}
+      FRONTEND_URL: ${FRONTEND_URL:-http://127.0.0.1:5173}
+      JWT_AUDIENCE: ${JWT_AUDIENCE:-cortex-api}
+    ports:
+      - target: 8080
+        host_ip: 127.0.0.1
+    networks: [cortex_gw_private]
+    depends_on:
+      auth-mock:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:8080/readyz').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 2s
+      timeout: 3s
+      retries: 10
+
+networks:
+  cortex_gw_private:
