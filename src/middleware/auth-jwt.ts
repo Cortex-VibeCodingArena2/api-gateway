@@ -3,8 +3,17 @@ import { createRemoteJWKSet, errors, jwtVerify } from 'jose';
 
 export type IdentityEnv = { Variables: { identityHeaders: Headers } };
 
-const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ROLE = /^[a-zA-Z0-9_-]{1,64}$/;
+
+function normalizedEmail(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const email = value.trim().toLowerCase();
+  const [local, domain, extra] = email.split('@');
+  if (local && domain && extra === undefined && !/\s/.test(email) && domain.slice(1, -1).includes('.')) {
+    return email;
+  }
+  return undefined;
+}
 
 export function requireAuth(serviceOrigin: URL, issuer: string, audience: string): MiddlewareHandler<IdentityEnv> {
   const jwks = createRemoteJWKSet(new URL('/api/auth/jwks', serviceOrigin), { timeoutDuration: 2_000 });
@@ -32,9 +41,8 @@ export function requireAuth(serviceOrigin: URL, issuer: string, audience: string
         'x-user-id': payload.sub,
         'x-user-role': typeof payload.role === 'string' && ROLE.test(payload.role) ? payload.role.toLowerCase() : 'collaborateur',
       });
-      if (typeof payload.email === 'string' && EMAIL.test(payload.email.trim())) {
-        identity.set('x-user-email', payload.email.trim().toLowerCase());
-      }
+      const email = normalizedEmail(payload.email);
+      if (email) identity.set('x-user-email', email);
       c.set('identityHeaders', identity);
     } catch (error) {
       if (!(error instanceof errors.JOSEError) || error instanceof errors.JWKSTimeout || error.code === 'ERR_JOSE_GENERIC') {

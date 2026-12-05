@@ -23,9 +23,9 @@ test('core routes require JWT, inject verified x-user-id/role/email, strip forge
   const signing = await generateKeyPair('EdDSA');
   const jwk = { ...await exportJWK(signing.publicKey), alg: 'EdDSA', kid: 'k' };
   const authUrl = await listen(t, () => Response.json({ keys: [jwk] }));
-  const seen: Array<{ path: string; headers: Headers; body: string }> = [];
+  const seen: Array<{ path: string; method: string; headers: Headers; body: string }> = [];
   const coreUrl = await listen(t, async (request) => {
-    seen.push({ path: new URL(request.url).pathname, headers: request.headers, body: await request.text() });
+    seen.push({ path: new URL(request.url).pathname, method: request.method, headers: request.headers, body: await request.text() });
     return new Response('event: done\ndata: {"ok":true}\n\n', {
       status: 200,
       headers: { 'content-type': 'text/event-stream' },
@@ -35,6 +35,7 @@ test('core routes require JWT, inject verified x-user-id/role/email, strip forge
   const env = gatewayEnv.parse({
     AUTH_SERVICE_URL: authUrl,
     CORE_SERVICE_URL: coreUrl,
+    INTEGRATION_SERVICE_URL: coreUrl,
     BETTER_AUTH_URL: issuer,
     FRONTEND_URL: frontend,
   });
@@ -82,7 +83,22 @@ test('core routes require JWT, inject verified x-user-id/role/email, strip forge
   });
   assert.equal(procRes.status, 200);
 
-  assert.equal(seen.length, 4);
+  const preferences = '/api/integrations/relevance/preferences';
+  const changes = [
+    { path: '/processes/proc-123', method: 'PUT', body: JSON.stringify({ title: 'Achats' }) },
+    { path: `/alerts/${encodeURIComponent('alert-drift-doc:version.1')}`, method: 'PATCH', body: '{"status":"resolved"}' },
+    { path: preferences, method: 'PUT', body: ' '.repeat(17 * 1024) + '{}' },
+  ];
+  const headers = { authorization: `Bearer ${jwt}`, 'content-type': 'application/json' };
+  for (const { path, method, body } of changes) {
+    const response = await fetch(gwUrl + path, { method, headers, body });
+    assert.equal(response.status, 200);
+    await response.body?.cancel();
+  }
+  assert.equal((await fetch(gwUrl + preferences, { method: 'PUT', body: '{}' })).status, 401);
+  assert.equal((await fetch(gwUrl + preferences, { method: 'PUT', headers, body: ' '.repeat(129 * 1024) })).status, 413);
+  assert.equal((await fetch(`${gwUrl}/api/integrations/google/sync`, { method: 'POST', headers, body: ' '.repeat(17 * 1024) })).status, 413);
+  assert.deepEqual(seen.slice(4).map(({ path, method, body }) => ({ path, method, body })), changes);
   assert.equal(seen[0]!.path, '/chat');
   assert.equal(seen[0]!.headers.get('x-user-id'), 'claire');
   assert.equal(seen[0]!.headers.get('x-user-role'), 'finance');

@@ -45,7 +45,7 @@ export function createServiceProxy({
       const upstream = await fetch(target, {
         method: request.method,
         headers,
-        body: request.method === 'POST' ? await request.arrayBuffer() : undefined,
+        body: request.body === null ? undefined : await request.arrayBuffer(),
         redirect: 'manual',
         signal: AbortSignal.any([timeout, request.signal]),
       });

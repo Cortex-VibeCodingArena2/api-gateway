@@ -74,17 +74,26 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     c.json({ id: c.get('identityHeaders').get('x-user-id') }),
   );
 
-  app.use('/api/integrations/*', bodyLimit({
+  const preferencesPath = '/api/integrations/relevance/preferences';
+  const integrationLimit = bodyLimit({
     maxSize: 16 * 1024,
     onError: (c) => c.json({ error: 'request_too_large' }, 413),
-  }), async (c, next) => {
+  });
+  const preferencesLimit = bodyLimit({
+    maxSize: 128 * 1024,
+    onError: (c) => c.json({ error: 'request_too_large' }, 413),
+  });
+  app.use('/api/integrations/*', (c, next) => {
     if (c.req.method === 'GET' && c.req.path === '/api/integrations/google/callback') return next();
     return auth(c, next);
-  });
-  app.on(['GET', 'POST'], '/api/integrations/*', (c) => {
+  }, (c, next) => (c.req.method === 'PUT' && c.req.path === preferencesPath
+    ? preferencesLimit : integrationLimit)(c, next));
+  const forwardIntegration = (c: Context<IdentityEnv>) => {
     if (!integrationProxy) return c.json({ error: 'integration_service_unavailable' }, 503);
     return integrationProxy(c.req.raw, peerAddress(c));
-  });
+  };
+  app.on(['GET', 'POST'], '/api/integrations/*', forwardIntegration);
+  app.put(preferencesPath, forwardIntegration);
 
   const coreLimit = bodyLimit({
     maxSize: 256 * 1024,
