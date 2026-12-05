@@ -4,3 +4,10 @@
 node_modules/
 dist/
 *.tsbuildinfo
+coverage/
+ci-findings/
+zap-reports/
+sbom/
+ci-digests/
+.env.ci
+.ci-stack.log
