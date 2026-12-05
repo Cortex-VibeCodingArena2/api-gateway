@@ -1,0 +1,108 @@
+name: QA Nightly (Smoke & DAST)
+
+on:
+  schedule:
+    - cron: "0 2 * * *"
+  workflow_dispatch:
+
+env:
+  GITEA_SERVER: ${{ github.server_url }}
+  GITEA_OCI_REGISTRY_HOST: gitea.mac-ops.dev
+  GITEA_OWNER: ${{ github.repository_owner }}
+  GITEA_REPO: ${{ github.repository }}
+  GITEA_REPO_NAME: ${{ github.event.repository.name }}
+  CI_IMAGE_TAG_DEFAULT: v0.1.0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve-ci-registry:
+    name: Resolve Tailscale CI Registry
+    runs-on: ubuntu-arm64
+    outputs:
+      host: ${{ steps.resolve.outputs.host }}
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          sparse-checkout: scripts/ci
+          sparse-checkout-cone-mode: false
+      - id: resolve
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          if [ -n "${DOPPLER_TOKEN:-}" ]; then
+            # Expand registry settings after Doppler has populated the child environment.
+            # shellcheck disable=SC2016
+            tag=$(doppler run -- bash -eu -c '
+              source scripts/ci/resolve-registry.sh
+              resolve_oci_registry
+              printf "host=%s\n" "$OCI_REGISTRY_HOST" >> "$GITHUB_OUTPUT"
+              printf "%s" "${CI_IMAGE_TAG:-$CI_IMAGE_TAG_DEFAULT}"
+            ')
+          else
+            source scripts/ci/resolve-registry.sh
+            resolve_oci_registry
+            printf 'host=%s\n' "$OCI_REGISTRY_HOST" >> "$GITHUB_OUTPUT"
+            tag="$CI_IMAGE_TAG_DEFAULT"
+          fi
+          if [[ ! $tag =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}$ ]]; then
+            echo 'CI_IMAGE_TAG is not a valid image tag.' >&2
+            exit 1
+          fi
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+
+  nightly-smoke-and-zap:
+    name: Bruno Smoke & Full ZAP Baseline
+    needs: [resolve-ci-registry]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    env:
+      NIGHTLY_TAG: nightly-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Build local image & start ephemeral stack
+        run: |
+          export GATEWAY_IMAGE="cortex-api-gateway:${NIGHTLY_TAG}"
+          docker build -t "$GATEWAY_IMAGE" .
+          scripts/ci/start-ephemeral-stack.sh
+      - name: Run Bruno Health & Auth OK smoke tests
+        working-directory: bruno
+        run: |
+          base_url="${CI_SMOKE_API_URL:-${CI_API_URL:?}}"
+          bru_cmd=(bru)
+          command -v bru >/dev/null 2>&1 || bru_cmd=(npx --no-install @usebruno/cli)
+          "${bru_cmd[@]}" run Health --env local --env-var "baseUrl=${base_url}"
+          "${bru_cmd[@]}" run "Auth/Auth OK.bru" --env local --env-var "baseUrl=${base_url}"
+      - name: Run OWASP ZAP baseline
+        continue-on-error: true
+        run: ZAP_TARGET_URL="${CI_API_URL:?}/healthz" scripts/ci/run-zap-scans.sh
+      - if: always()
+        run: |
+          scripts/ci/stop-ephemeral-stack.sh
+          docker image rm -f "cortex-api-gateway:${NIGHTLY_TAG}" >/dev/null 2>&1 || true
+      - if: always()
+        uses: actions/upload-artifact@ff15f0306b3f739f7b6fd43fb5d26cd321bd4de5 # v3.2.1
+        with: {name: nightly-zap-reports, path: zap-reports/, if-no-files-found: ignore}
+
+  notify-discord:
+    name: Notify Discord
+    if: always()
+    continue-on-error: true
+    needs: [resolve-ci-registry, nightly-smoke-and-zap]
+    runs-on: ubuntu-arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+          DEPLOY_ENV: QA nocturne
+          CI_CHECK_NIGHTLY_SMOKE_ZAP: "${{ needs.nightly-smoke-and-zap.result }}"
+        run: |
+          if [ -z "${DOPPLER_TOKEN:-}" ]; then
+            echo "DOPPLER_CI_SERVICE_TOKEN unset; skipping Discord notification."
+            exit 0
+          fi
+          doppler run -- bash scripts/ci/notify-discord.sh
