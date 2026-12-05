@@ -9,7 +9,7 @@ export function createCoreProxy(serviceOrigin: URL, publicOrigin: URL) {
     serviceOrigin,
     publicOrigin,
     // Never expose /internal/*; only user-facing core routes are allowed.
-    pathPattern: /^\/(?:chat|challenge|insights(?:\/[a-zA-Z0-9_-]+)+)\/?$/,
+    pathPattern: /^\/(?:chat|challenge|insights(?:\/[a-zA-Z0-9_-]+)+|processes(?:\/[a-zA-Z0-9_-]+)*|alerts(?:\/[a-zA-Z0-9_-]+)*)\/?$/,
     requestHeaders,
     timeoutMs: 120_000,
     unavailableError: 'core_service_unavailable',
