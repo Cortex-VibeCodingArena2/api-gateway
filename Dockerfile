@@ -6,7 +6,6 @@ FROM base AS development
 RUN npm ci --ignore-scripts
 COPY --chown=node:node tsconfig.json ./
 COPY --chown=node:node src ./src
-COPY --chown=node:node drizzle ./drizzle
 USER node
 CMD ["node", "--import", "tsx", "--watch", "src/index.ts"]
 
@@ -18,7 +17,6 @@ FROM base AS production
 ENV NODE_ENV=production
 RUN npm ci --omit=dev --ignore-scripts
 COPY --from=build /app/dist ./dist
-COPY --from=build /app/drizzle ./drizzle
 USER node
 EXPOSE 8080
 CMD ["node", "dist/index.js"]

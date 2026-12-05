@@ -1,7 +1,7 @@
 # Documentation des routes — API Gateway
 
 L’API Gateway (`api-gateway`, port `8080` par défaut en local) est l’unique point d’entrée exposé aux clients.
-Elle relaie les routes `/api/auth/*` vers le microservice privé `authentication-service` (port interne `3001`) et valide les JWT via JWKS pour les routes protégées.
+Elle relaie les routes `/api/auth/*` vers `authentication-service` (port interne `3001`), valide les JWT via JWKS pour les routes protégées, et relaie `/api/integrations/*` vers `integration-service` (port interne `3002`, via `INTEGRATION_SERVICE_URL`).
 
 Une collection **Bruno** prête à l’emploi est disponible dans [`api-gateway/bruno/`](../bruno/).
 
@@ -125,37 +125,36 @@ Une collection **Bruno** prête à l’emploi est disponible dans [`api-gateway/
 
 ---
 
-## 4. Intégrations Google (`/api/integrations/*`)
+## 4. Intégrations (`/api/integrations/*` — Proxy vers `integration-service`)
 
-Toutes les routes exigent `Authorization: Bearer <jwt>`, sauf le callback OAuth (appelé par Google, protégé par `state` à usage unique + cookie HttpOnly `cortex_google_oauth`). Corps limité à 16 Ko.
+Routes relayées vers `INTEGRATION_SERVICE_URL` (timeout `60 s`, corps limité à `16 Ko`, chemins canoniques `^/api/integrations(?:/[a-zA-Z0-9_-]+)+/?$` uniquement).
+Toutes les routes exigent `Authorization: Bearer <jwt>` vérifié par la gateway avant relais, sauf `GET /api/integrations/google/callback` (appelé par Google, protégé côté `integration-service` par `state` + cookie HttpOnly `cortex_google_oauth`). Les cookies ne sont transmis que sur les routes `.../callback`.
 
 | Méthode | Route | Rôle |
 |---|---|---|
 | `GET` | `/api/integrations/connectors` | Liste des connecteurs et statut de connexion de l'utilisateur |
 | `GET` | `/api/integrations/events?connector&source&limit≤200` | Événements au format canonique |
 | `GET` | `/api/integrations/google/status` | État de la connexion Google |
-| `POST` | `/api/integrations/google/connect` `{sources}` | `mock` : connecte direct ; `live` : renvoie l'URL OAuth (PKCE S256, scopes `*.readonly`) |
+| `POST` | `/api/integrations/google/connect` `{sources}` | Démarre la connexion Google (`mock` ou URL OAuth PKCE S256) |
 | `GET` | `/api/integrations/google/callback` | Retour Google → redirige vers `FRONTEND_URL/integrations?provider=google&status=connected\|error&reason=` |
 | `POST` | `/api/integrations/google/sync` `{sources, sinceDays≤90, maxItemsPerSource≤100}` | Synchronise Gmail / Drive / Calendar |
 | `POST` | `/api/integrations/google/disconnect` | Révoque le token et supprime les données |
 
-Variables : `GOOGLE_MODE` (`mock` par défaut, `live` exige `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `TOKEN_ENCRYPTION_KEY` 32 octets base64), `STORE` (`memory` par défaut, `postgres` exige `DATABASE_URL` ; migrations : `npm run db:generate` / `npm run db:migrate`). Le refresh token est chiffré AES-256-GCM et lié au `userId`. En `STORE=postgres`, `/readyz` vérifie aussi la base.
+Si `INTEGRATION_SERVICE_URL` n’est pas configuré, la gateway répond `503 {"error":"integration_service_unavailable"}` (après contrôle JWT).
 
 ## Récapitulatif des codes d’erreur Gateway
 
 | Code | Corps JSON | Cause |
 | :--- | :--- | :--- |
-| `400` | `{"error":"invalid_request"}` | Paramètres de requête ou corps JSON invalide sur `/api/integrations/*` |
 | `401` | `{"error":"unauthorized"}` | JWT absent, invalide, expiré ou claims invalides |
 | `403` | `{"error":"untrusted_origin"}` | En-tête `Origin` non autorisé sur `POST /api/auth/*` |
-| `404` | `{"error":"not_found"}` | Chemin `/api/auth/*` non canonique ou route inconnue |
-| `409` | `{"error":"not_connected" \| "sync_in_progress" \| "reauthorization_required"}` | Connexion Google absente, synchro déjà active ou consentement révoqué |
+| `404` | `{"error":"not_found"}` | Chemin `/api/auth/*` ou `/api/integrations/*` non canonique, ou route inconnue |
 | `413` | `{"error":"request_too_large"}` | Corps > 64 Ko sur `/api/auth/*` ou > 16 Ko sur `/api/integrations/*` |
 | `429` | `{"error":"rate_limited"}` | Limite de 120 req/min/IP atteinte sur `/api/auth/*` |
 | `500` | `{"error":"internal_error"}` | Erreur interne non gérée |
-| `502` | `{"error":"auth_service_unavailable"}` | `authentication-service` injoignable |
-| `503` | `{"status":"not ready"}` / `{"error":"auth_service_unavailable"}` | Service non prêt (`/readyz`) ou JWKS indisponible |
-| `504` | `{"error":"auth_service_unavailable"}` | Timeout (10 s) du proxy vers `authentication-service` |
+| `502` | `{"error":"auth_service_unavailable"}` / `{"error":"integration_service_unavailable"}` | Service amont injoignable |
+| `503` | `{"status":"not ready"}` / `{"error":"auth_service_unavailable"}` / `{"error":"integration_service_unavailable"}` | Service non prêt (`/readyz`), JWKS indisponible ou `INTEGRATION_SERVICE_URL` absent |
+| `504` | `{"error":"auth_service_unavailable"}` / `{"error":"integration_service_unavailable"}` | Timeout du proxy vers le service amont |
 
 ---
 
