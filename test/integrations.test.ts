@@ -6,8 +6,9 @@ import { serve } from '@hono/node-server';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { createApp } from '../src/app.js';
 import { canonicalEvent } from '../src/canonical.js';
-import { googleEndpoints, type GoogleEndpoints } from '../src/connectors/google/api.js';
+import { GoogleApi, googleEndpoints, type GoogleEndpoints } from '../src/connectors/google/api.js';
 import { calendarToDraft } from '../src/connectors/google/calendar.js';
+import { driveToDraft, fetchDrive } from '../src/connectors/google/drive.js';
 import { gmailToDraft } from '../src/connectors/google/gmail.js';
 import { createConnectors } from '../src/connectors/registry.js';
 import { decryptSecret, encryptSecret } from '../src/crypto.js';
@@ -330,4 +331,31 @@ test('live sync refreshes invalidated cached access tokens, handles calendar, an
   const failedSync = await callRevoked('/api/integrations/google/sync', 'bob', { method: 'POST', body: '{}' });
   assert.equal(failedSync.status, 409);
   assert.deepEqual(await failedSync.json(), { error: 'reauthorization_required' });
+});
+
+test('drive ignores prototype-key mimeTypes in both classification and export selection', async (t) => {
+  const draft = driveToDraft({
+    id: 'proto-1',
+    name: 'Odd File',
+    mimeType: 'toString',
+    modifiedTime: '2026-12-05T10:00:00Z',
+  }, null);
+  assert.equal(draft.contentType, 'file');
+
+  let exportCalled = false;
+  const driveUrl = await listen(t, (req) => {
+    const pathname = new URL(req.url).pathname;
+    if (pathname.endsWith('/export')) exportCalled = true;
+    if (pathname === '/files') {
+      return Response.json({
+        files: [{ id: 'proto-1', name: 'Odd File', mimeType: 'toString', modifiedTime: '2026-12-05T10:00:00Z' }],
+      });
+    }
+    return new Response(null, { status: 404 });
+  });
+  const api = new GoogleApi({ ...googleEndpoints, drive: driveUrl }, { clientId: 'c', clientSecret: 's', redirectUri: 'http://localhost:8080/cb' });
+  const drafts = await fetchDrive(api, 'tok', 7, 10, new Date('2026-12-05T10:00:00Z'));
+  assert.equal(drafts.length, 1);
+  assert.equal(drafts[0]?.contentType, 'file');
+  assert.equal(exportCalled, false);
 });

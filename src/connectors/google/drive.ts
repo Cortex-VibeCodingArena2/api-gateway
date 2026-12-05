@@ -20,11 +20,11 @@ interface DriveFile {
   permissions?: Permission[];
 }
 
-const EXPORTS: Record<string, string> = {
-  'application/vnd.google-apps.document': 'text/plain',
-  'application/vnd.google-apps.presentation': 'text/plain',
-  'application/vnd.google-apps.spreadsheet': 'text/csv',
-};
+const EXPORTS = new Map<string, string>([
+  ['application/vnd.google-apps.document', 'text/plain'],
+  ['application/vnd.google-apps.presentation', 'text/plain'],
+  ['application/vnd.google-apps.spreadsheet', 'text/csv'],
+]);
 const PLAIN = /^(text\/|application\/json$)/;
 const MAX_DOWNLOAD = 256 * 1024;
 
@@ -42,7 +42,7 @@ export function driveVisibility(file: DriveFile): { visibility: Visibility; read
 export function driveToDraft(file: DriveFile, text: string | null): DraftEvent {
   const owner = file.owners?.[0];
   const { visibility, readEmails } = driveVisibility(file);
-  const isDoc = file.mimeType in EXPORTS || PLAIN.test(file.mimeType);
+  const isDoc = EXPORTS.has(file.mimeType) || PLAIN.test(file.mimeType);
   return {
     sourceTool: GOOGLE_SOURCES.drive.sourceTool,
     sourceId: file.id,
@@ -67,7 +67,7 @@ export function driveToDraft(file: DriveFile, text: string | null): DraftEvent {
 async function readContent(api: GoogleApi, token: string, file: DriveFile): Promise<string | null> {
   const base = api.endpoints.drive;
   const id = encodeURIComponent(file.id);
-  const exportAs = EXPORTS[file.mimeType];
+  const exportAs = EXPORTS.get(file.mimeType);
   try {
     if (exportAs) return await api.text(url(base, `/files/${id}/export`, { mimeType: exportAs }), token, MAX_DOWNLOAD);
     if (PLAIN.test(file.mimeType) && Number(file.size ?? Infinity) <= MAX_DOWNLOAD) {
