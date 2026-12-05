@@ -15,6 +15,7 @@ export const gatewayEnv = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(8080),
   AUTH_SERVICE_URL: internalOrigin,
   INTEGRATION_SERVICE_URL: internalOrigin.optional(),
+  CORE_SERVICE_URL: internalOrigin.optional(),
   BETTER_AUTH_URL: origin,
   FRONTEND_URL: origin,
   JWT_AUDIENCE: z.string().min(1).default('cortex-api'),

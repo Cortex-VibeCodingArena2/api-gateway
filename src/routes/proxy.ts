@@ -17,7 +17,7 @@ export function createServiceProxy({
   timeoutMs,
   unavailableError,
 }: ServiceProxyOptions) {
-  return async (request: Request, peerAddress: string) => {
+  return async (request: Request, peerAddress: string, extraHeaders?: Headers) => {
     const incoming = new URL(request.url);
     if (!pathPattern.test(incoming.pathname)) {
       return Response.json({ error: 'not_found' }, { status: 404 });
@@ -33,6 +33,9 @@ export function createServiceProxy({
       const value = request.headers.get(name);
       if (value !== null && !hopByHop.includes(name)) headers.set(name, value);
     }
+    if (extraHeaders) {
+      for (const [name, value] of extraHeaders) headers.set(name, value);
+    }
     headers.set('x-forwarded-host', publicOrigin.host);
     headers.set('x-forwarded-proto', publicOrigin.protocol.slice(0, -1));
     headers.set('x-forwarded-for', peerAddress);
@@ -47,7 +50,7 @@ export function createServiceProxy({
         signal: AbortSignal.any([timeout, request.signal]),
       });
       const result = new Headers();
-      for (const name of ['content-type', 'location', 'retry-after', 'www-authenticate']) {
+      for (const name of ['content-type', 'cache-control', 'location', 'retry-after', 'www-authenticate']) {
         const value = upstream.headers.get(name);
         if (value !== null) result.set(name, value);
       }

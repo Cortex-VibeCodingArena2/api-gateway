@@ -1,7 +1,7 @@
 # Documentation des routes — API Gateway
 
 L’API Gateway (`api-gateway`, port `8080` par défaut en local) est l’unique point d’entrée exposé aux clients.
-Elle relaie les routes `/api/auth/*` vers `authentication-service` (port interne `3001`), valide les JWT via JWKS pour les routes protégées, et relaie `/api/integrations/*` vers `integration-service` (port interne `3002`, via `INTEGRATION_SERVICE_URL`).
+Elle relaie les routes `/api/auth/*` vers `authentication-service` (port interne `3001`), valide les JWT via JWKS pour les routes protégées, relaie `/api/integrations/*` vers `integration-service` (port interne `3002`, via `INTEGRATION_SERVICE_URL`) et relaie `/chat`, `/challenge`, `/insights/*` vers `core-service` (port interne `3003`, via `CORE_SERVICE_URL`). Les routes `/internal/*` du core ne sont jamais exposées par la gateway.
 
 Une collection **Bruno** prête à l’emploi est disponible dans [`api-gateway/bruno/`](../bruno/).
 
@@ -93,7 +93,7 @@ Une collection **Bruno** prête à l’emploi est disponible dans [`api-gateway/
 ### `GET /api/auth/token`
 - **Auth** : Cookie de session Better Auth
 - **Description** : Émet un JWT signé en **EdDSA** pour les appels API vers la gateway et les futurs microservices.
-  - Claims : `sub` (ID utilisateur), `iss` (`BETTER_AUTH_URL`), `aud` (`JWT_AUDIENCE`, défaut `cortex-api`), `iat`, `exp`.
+  - Claims : `sub` (ID utilisateur), `email` (adresse email), `role` (`direction`, `finance`, `tech`, `dpo`, `collaborateur`), `iss` (`BETTER_AUTH_URL`), `aud` (`JWT_AUDIENCE`, défaut `cortex-api`), `iat`, `exp`.
   - Durée de vie : **5 minutes**.
 - **Réponse `200 OK`** :
   ```json
@@ -134,13 +134,33 @@ Toutes les routes exigent `Authorization: Bearer <jwt>` vérifié par la gateway
 |---|---|---|
 | `GET` | `/api/integrations/connectors` | Liste des connecteurs et statut de connexion de l'utilisateur |
 | `GET` | `/api/integrations/events?connector&source&limit≤200` | Événements au format canonique |
+| `GET` | `/api/integrations/quarantine` | Événements bloqués par le Data Cleaner (PII, injection de prompt) |
 | `GET` | `/api/integrations/google/status` | État de la connexion Google |
 | `POST` | `/api/integrations/google/connect` `{sources}` | Démarre la connexion Google (`mock` ou URL OAuth PKCE S256) |
 | `GET` | `/api/integrations/google/callback` | Retour Google → redirige vers `FRONTEND_URL/integrations?provider=google&status=connected\|error&reason=` |
-| `POST` | `/api/integrations/google/sync` `{sources, sinceDays≤90, maxItemsPerSource≤100}` | Synchronise Gmail / Drive / Calendar |
-| `POST` | `/api/integrations/google/disconnect` | Révoque le token et supprime les données |
+| `POST` | `/api/integrations/google/sync` `{sources, sinceDays≤90, maxItemsPerSource≤100}` | Synchronise Gmail / Drive / Calendar et pousse vers `core-service` |
+| `POST` | `/api/integrations/google/disconnect` | Révoque le token et supprime les données (local + core) |
 
 Si `INTEGRATION_SERVICE_URL` n’est pas configuré, la gateway répond `503 {"error":"integration_service_unavailable"}` (après contrôle JWT).
+
+---
+
+## 5. Cerveau & Challenger (`/chat`, `/challenge`, `/insights/*` — Proxy vers `core-service`)
+
+Routes relayées vers `CORE_SERVICE_URL` (timeout `120 s` pour supporter le streaming SSE, corps limité à `256 Ko`).
+Toutes ces routes exigent `Authorization: Bearer <jwt>`. Tout en-tête `x-user-*` envoyé par le client est supprimé et remplacé exclusivement par l’identité vérifiée du JWT : `x-user-id`, `x-user-role`, `x-user-email`.
+Les routes `/internal/*` ne sont jamais relayées (`404`).
+
+| Méthode | Route | Rôle |
+|---|---|---|
+| `POST` | `/chat` | Conversation SSE avec le Cerveau (événements `token`, `citations`, `challenge`, `done`) |
+| `POST` | `/challenge` | Audit indépendant par le Challenger (OpenAI / fake) avec alerte/escalade DPO éventuelle |
+| `GET` | `/insights/treasury` | Synthèse trésorerie (réservée aux rôles `direction` et `finance`, `403` sinon) |
+| `GET` | `/insights/bus-factor` | Détection des savoirs critiques concentrés sur une personne (ex. Marc Lefèvre sur SEPA) |
+| `GET` | `/insights/deduplicate` | Détection des tâches / tickets en double (ex. `TECH-042`) |
+| `GET` | `/insights/compliance` | Vérification de conformité réglementaire (RGPD, CNIL, AI Act, Code du travail) |
+
+Si `CORE_SERVICE_URL` n’est pas configuré, la gateway répond `503 {"error":"core_service_unavailable"}` (après contrôle JWT).
 
 ## Récapitulatif des codes d’erreur Gateway
 

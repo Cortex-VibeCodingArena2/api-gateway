@@ -3,6 +3,9 @@ import { createRemoteJWKSet, errors, jwtVerify } from 'jose';
 
 export type IdentityEnv = { Variables: { identityHeaders: Headers } };
 
+const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ROLE = /^[a-zA-Z0-9_-]{1,64}$/;
+
 export function requireAuth(serviceOrigin: URL, issuer: string, audience: string): MiddlewareHandler<IdentityEnv> {
   const jwks = createRemoteJWKSet(new URL('/api/auth/jwks', serviceOrigin), { timeoutDuration: 2_000 });
   return async (c, next) => {
@@ -25,7 +28,14 @@ export function requireAuth(serviceOrigin: URL, issuer: string, audience: string
       });
       if (!payload.sub || !/^[a-zA-Z0-9_-]{1,128}$/.test(payload.sub)) return unauthorized();
       // A fresh object: no incoming x-user-* headers can become trusted identity.
-      c.set('identityHeaders', new Headers({ 'x-user-id': payload.sub }));
+      const identity = new Headers({
+        'x-user-id': payload.sub,
+        'x-user-role': typeof payload.role === 'string' && ROLE.test(payload.role) ? payload.role.toLowerCase() : 'collaborateur',
+      });
+      if (typeof payload.email === 'string' && EMAIL.test(payload.email.trim())) {
+        identity.set('x-user-email', payload.email.trim().toLowerCase());
+      }
+      c.set('identityHeaders', identity);
     } catch (error) {
       if (!(error instanceof errors.JOSEError) || error instanceof errors.JWKSTimeout || error.code === 'ERR_JOSE_GENERIC') {
         return c.json({ error: 'auth_service_unavailable' }, 503);

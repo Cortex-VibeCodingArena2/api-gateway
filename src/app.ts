@@ -1,4 +1,4 @@
-import { Hono } from 'hono';
+import { type Context, Hono } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
@@ -7,6 +7,7 @@ import type { IdentityEnv } from './middleware/auth-jwt.js';
 import { requireAuth } from './middleware/auth-jwt.js';
 import { authRateLimit, peerAddress } from './middleware/auth-rate-limit.js';
 import { createAuthProxy } from './routes/auth-proxy.js';
+import { createCoreProxy } from './routes/core-proxy.js';
 import { createIntegrationProxy } from './routes/integration-proxy.js';
 
 export function createApp(env: GatewayEnv, isDraining = () => false) {
@@ -17,6 +18,9 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
   const integrationProxy = env.INTEGRATION_SERVICE_URL
     ? createIntegrationProxy(env.INTEGRATION_SERVICE_URL, publicOrigin)
     : null;
+  const coreProxy = env.CORE_SERVICE_URL
+    ? createCoreProxy(env.CORE_SERVICE_URL, publicOrigin)
+    : null;
   const auth = requireAuth(serviceOrigin, env.BETTER_AUTH_URL, env.JWT_AUDIENCE);
 
   app.use(secureHeaders({
@@ -25,17 +29,19 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     // OAuth navigations may leave the API origin.
     referrerPolicy: 'no-referrer',
   }));
-  app.use('/api/*', async (c, next) => {
-    await next();
-    c.header('Cache-Control', 'no-store');
-  });
   const trustedOrigins = [env.BETTER_AUTH_URL, env.FRONTEND_URL];
-  app.use('/api/*', cors({
+  const apiCors = cors({
     origin: trustedOrigins,
     credentials: true,
     allowMethods: ['GET', 'POST', 'OPTIONS'],
     allowHeaders: ['Authorization', 'Content-Type'],
-  }));
+  });
+  for (const pattern of ['/api/*', '/chat', '/challenge', '/insights/*']) {
+    app.use(pattern, async (c, next) => {
+      await next();
+      c.header('Cache-Control', 'no-store');
+    }, apiCors);
+  }
 
   app.get('/healthz', (c) => c.json({ status: 'ok' }));
   app.get('/readyz', async (c) => {
@@ -79,6 +85,21 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     if (!integrationProxy) return c.json({ error: 'integration_service_unavailable' }, 503);
     return integrationProxy(c.req.raw, peerAddress(c));
   });
+
+  const coreLimit = bodyLimit({
+    maxSize: 256 * 1024,
+    onError: (c) => c.json({ error: 'request_too_large' }, 413),
+  });
+  for (const path of ['/chat', '/challenge', '/insights/*']) {
+    app.use(path, coreLimit, auth);
+  }
+  const forwardCore = (c: Context<IdentityEnv>) => {
+    if (!coreProxy) return c.json({ error: 'core_service_unavailable' }, 503);
+    return coreProxy(c.req.raw, peerAddress(c), c.get('identityHeaders'));
+  };
+  app.post('/chat', forwardCore);
+  app.post('/challenge', forwardCore);
+  app.on(['GET', 'POST'], '/insights/*', forwardCore);
 
   app.onError((_error, c) => {
     console.error('Gateway request failed');
