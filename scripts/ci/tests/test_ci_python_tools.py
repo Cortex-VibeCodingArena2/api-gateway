@@ -186,6 +186,56 @@ class ExportSonarFindingsTests(unittest.TestCase):
             self.assertIn("skipping", res.stdout)
             self.assertFalse((Path(directory) / "ci-findings" / "sonarqube.json").exists())
 
+    def test_does_not_follow_redirects(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                if self.path.startswith("/api/issues/search?"):
+                    self.send_response(302)
+                    self.send_header("Location", "/redirect-target")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"issues": []}')
+
+            def log_message(self, *args):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                with tempfile.TemporaryDirectory() as directory:
+                    result = self.run_export(f"http://127.0.0.1:{server.server_port}", directory)
+                    self.assertFalse((Path(directory) / "ci-findings" / "sonarqube.json").exists())
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("SonarQube returned HTTP 302", result.stderr)
+                self.assertEqual(len(requests), 1)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_rejects_non_http_urls_and_embedded_credentials(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for host in ("file:///tmp/sonar", "https://user:password@sonar.example"):
+                with self.subTest(host=host):
+                    result = self.run_export(host, directory)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("must be an HTTP(S) server URL without credentials", result.stderr)
+
+    def run_export(self, host, directory):
+        return subprocess.run(
+            [sys.executable, str(CI_SCRIPTS / "export-sonar-findings.py")],
+            cwd=directory,
+            env={**os.environ, "SONAR_HOST_URL": host, "SONAR_TOKEN": "test-token", "SONAR_PROJECT_KEY": "gateway"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
     def test_exports_issues_using_sonar_properties_fallback(self):
         captured = {}
 
@@ -223,7 +273,7 @@ class ExportSonarFindingsTests(unittest.TestCase):
                 (tmp / "sonar-project.properties").write_text("sonar.projectKey=cortex-prop-key\n", encoding="utf-8")
                 env = {
                     **os.environ,
-                    "SONAR_HOST_URL": f"127.0.0.1:{server.server_port}",
+                    "SONAR_HOST_URL": f"127.0.0.1:{server.server_port}/sonarqube/",
                     "SONAR_TOKEN": "tok_secret_123",
                     "SONAR_PROJECT_KEY": "",
                 }
@@ -238,6 +288,7 @@ class ExportSonarFindingsTests(unittest.TestCase):
                 self.assertEqual(res.returncode, 0, res.stderr)
                 expected_auth = "Basic " + base64.b64encode(b"tok_secret_123:").decode("ascii")
                 self.assertEqual(captured["auth"], expected_auth)
+                self.assertTrue(captured["path"].startswith("/sonarqube/api/issues/search?"))
                 self.assertIn("componentKeys=cortex-prop-key", captured["path"])
                 self.assertIn("resolved=false", captured["path"])
                 payload = json.loads((tmp / "ci-findings" / "sonarqube.json").read_text(encoding="utf-8"))
