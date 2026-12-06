@@ -105,9 +105,16 @@ cd "$workdir"
 
 # Keep the runner's Git configuration (including URL rewrites) out of this checkout.
 unset GIT_CONFIG GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 export GIT_CEILING_DIRECTORIES="${PWD%/*}"
-git "${git_extra[@]}" clone --template= --depth 1 --branch "$target_branch" -- "$repo_url" repo
+git "${git_extra[@]}" clone --template= --depth 1 --branch "$target_branch" -- "$repo_url" repo || {
+  status=$?
+  echo "Could not clone Anja branch '$target_branch'. Check the repository URL and branch." >&2
+  if [[ -n "${ANJA_AUTH_HEADER:-}" ]]; then
+    echo 'Check that Doppler ANJA_GIT_TOKEN (or GITEA_TOKEN) has access to Anja, not just the OCI registry.' >&2
+  fi
+  exit "$status"
+}
 cd repo
 
 git config user.name "${GIT_BOT_NAME:-gitea-actions[bot]}"

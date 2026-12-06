@@ -476,6 +476,7 @@ class UpdateArgocdTagTests(unittest.TestCase):
 set -eu
 args=()
 while [[ "$1" != clone ]]; do args+=("$1"); shift; done
+test "$GIT_TERMINAL_PROMPT" = 0
 url="${@: -2:1}"
 if "$REAL_GIT" config --get-regexp '^(url\\.|remote\\.origin\\.proxy$|http\\.proxy$)'; then exit 91; fi
 test "$("$REAL_GIT" "${args[@]}" config --get-urlmatch http.extraHeader "$url")" = 'Authorization: Basic eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbg=='
@@ -518,6 +519,9 @@ exit 42
                     )
                     self.assertEqual(result.returncode, 42, result.stderr)
                     self.assertEqual(result.stdout.strip(), f"{expected_server}/Codex-VibeCodingArena/Anja.git")
+                    self.assertIn("Could not clone Anja branch 'develop'", result.stderr)
+                    self.assertIn("ANJA_GIT_TOKEN (or GITEA_TOKEN)", result.stderr)
+                    self.assertNotIn("test-token", result.stderr)
             for invalid_ip in ("not-an-ip", "http://192.0.2.1:3000", "http://100.64.0.5:99999"):
                 with self.subTest(invalid_ip=invalid_ip):
                     result = subprocess.run(
