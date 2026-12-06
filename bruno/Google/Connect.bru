@@ -23,7 +23,7 @@ body:json {
 docs {
   Démarre la connexion Google.
   - Mode `mock` : connecte immédiatement l'utilisateur au jeu de démo Helios Robotics (`connected: true`).
-  - Mode `live` : retourne `{"url": "https://accounts.google.com/..."}` (PKCE S256, scopes `*.readonly` des sources demandées) et pose le cookie HttpOnly `cortex_google_oauth` qui lie le flux au navigateur.
+  - Mode `live` : retourne `{"url": "https://accounts.google.com/..."}` (PKCE S256, scopes `*.readonly` des sources demandées) et pose le cookie HttpOnly `ajna_google_oauth` qui lie le flux au navigateur.
 
   Important : en mode live, ce cookie est reçu par Bruno, pas par votre navigateur. Ouvrir l'URL dans un navigateur externe finira sur `/integrations?status=error&reason=browser_mismatch`. Le flux live complet se teste depuis le front ; Bruno sert à tester le mode mock et les routes suivantes.
 }

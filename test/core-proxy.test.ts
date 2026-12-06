@@ -47,7 +47,7 @@ test('core routes require JWT, inject verified x-user-id/role/email, strip forge
   });
   const gwUrl = await listen(t, createApp(env).fetch);
 
-  const jwt = await new SignJWT({ email: 'Claire@Cortex-Demo.fr', role: 'Finance' })
+  const jwt = await new SignJWT({ email: 'Claire@Ajna.fr', role: 'Finance' })
     .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
     .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('claire')
     .sign(signing.privateKey);
@@ -108,7 +108,7 @@ test('core routes require JWT, inject verified x-user-id/role/email, strip forge
   assert.equal(seen[0]!.path, '/chat');
   assert.equal(seen[0]!.headers.get('x-user-id'), 'claire');
   assert.equal(seen[0]!.headers.get('x-user-role'), 'finance');
-  assert.equal(seen[0]!.headers.get('x-user-email'), 'claire@cortex-demo.fr');
+  assert.equal(seen[0]!.headers.get('x-user-email'), 'claire@ajna.fr');
   assert.equal(seen[1]!.path, '/insights/bus-factor');
   assert.equal(seen[1]!.headers.get('x-user-role'), 'finance');
   assert.equal(seen[2]!.path, '/alerts');
@@ -133,7 +133,7 @@ test('GET /org proxies with verified identity headers, requires JWT, and rejects
   });
   const gwUrl = await listen(t, createApp(env).fetch);
 
-  const jwt = await new SignJWT({ email: 'Claire@Cortex-Demo.fr', role: 'Finance' })
+  const jwt = await new SignJWT({ email: 'Claire@Ajna.fr', role: 'Finance' })
     .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
     .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('claire')
     .sign(signing.privateKey);
@@ -171,7 +171,7 @@ test('GET /org proxies with verified identity headers, requires JWT, and rejects
   assert.equal(seen[0]!.path, '/org');
   assert.equal(seen[0]!.headers.get('x-user-id'), 'claire');
   assert.equal(seen[0]!.headers.get('x-user-role'), 'finance');
-  assert.equal(seen[0]!.headers.get('x-user-email'), 'claire@cortex-demo.fr');
+  assert.equal(seen[0]!.headers.get('x-user-email'), 'claire@ajna.fr');
   assert.equal(seen[0]!.headers.get('authorization'), null);
 });
 
@@ -198,7 +198,7 @@ test('proxy forwards request bodies intact for PATCH /alerts/:id, PUT /processes
   });
   const gwUrl = await listen(t, createApp(env).fetch);
 
-  const jwt = await new SignJWT({ email: 'Claire@Cortex-Demo.fr', role: 'Finance' })
+  const jwt = await new SignJWT({ email: 'Claire@Ajna.fr', role: 'Finance' })
     .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
     .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('claire')
     .sign(signing.privateKey);
@@ -294,7 +294,7 @@ test('POST /challenge returns 404 and never calls upstream', async (t) => {
   });
   const gwUrl = await listen(t, createApp(env).fetch);
 
-  const jwt = await new SignJWT({ email: 'Claire@Cortex-Demo.fr', role: 'Finance' })
+  const jwt = await new SignJWT({ email: 'Claire@Ajna.fr', role: 'Finance' })
     .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
     .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('claire')
     .sign(signing.privateKey);
@@ -346,7 +346,7 @@ test('le dépôt de document pour un processus accepte 5 Mo en multipart, les au
     FRONTEND_URL: frontend,
   });
   const gwUrl = await listen(t, createApp(env).fetch);
-  const jwt = await new SignJWT({ email: 'alexandre@cortex-demo.fr', role: 'direction' })
+  const jwt = await new SignJWT({ email: 'alexandre@ajna.fr', role: 'direction' })
     .setProtectedHeader({ alg: 'EdDSA', kid: 'k' })
     .setIssuer(issuer).setAudience(audience).setIssuedAt().setExpirationTime('5m').setSubject('alexandre')
     .sign(signing.privateKey);

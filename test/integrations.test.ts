@@ -102,7 +102,7 @@ test('integration proxy forwards JWT, strips x-user-* and auth cookies, and pres
     seen.push({ path: u.pathname, search: u.search, method: request.method, body: await request.text(), headers: request.headers });
     if (u.pathname === '/api/integrations/google/connect') {
       return Response.json({ mode: 'live', connected: false, url: 'https://accounts.google.com/auth' }, {
-        headers: { 'set-cookie': 'cortex_google_oauth=nonce123; Path=/api/integrations/google/callback; HttpOnly; SameSite=Lax' },
+        headers: { 'set-cookie': 'ajna_google_oauth=nonce123; Path=/api/integrations/google/callback; HttpOnly; SameSite=Lax' },
       });
     }
     if (u.pathname === '/api/integrations/google/callback') {
@@ -110,7 +110,7 @@ test('integration proxy forwards JWT, strips x-user-* and auth cookies, and pres
         status: 302,
         headers: {
           location: `${frontend}/integrations?provider=google&status=connected`,
-          'set-cookie': 'cortex_google_oauth=; Path=/api/integrations/google/callback; Max-Age=0',
+          'set-cookie': 'ajna_google_oauth=; Path=/api/integrations/google/callback; Max-Age=0',
         },
       });
     }
@@ -124,7 +124,7 @@ test('integration proxy forwards JWT, strips x-user-* and auth cookies, and pres
   });
   assert.equal(connect.status, 200);
   assert.equal(connect.headers.get('cache-control'), 'no-store');
-  assert.match(connect.headers.getSetCookie()[0] ?? '', /^cortex_google_oauth=nonce123;/);
+  assert.match(connect.headers.getSetCookie()[0] ?? '', /^ajna_google_oauth=nonce123;/);
 
   const events = await call('/api/integrations/events?connector=google&limit=10', 'alice', {
     headers: { cookie: 'better-auth.session_token=secret', 'x-user-role': 'admin' },
@@ -132,11 +132,11 @@ test('integration proxy forwards JWT, strips x-user-* and auth cookies, and pres
   assert.equal(events.status, 200);
 
   const callback = await call('/api/integrations/google/callback?state=abc&code=123', null, {
-    headers: { cookie: 'cortex_google_oauth=nonce123' },
+    headers: { cookie: 'ajna_google_oauth=nonce123' },
   });
   assert.equal(callback.status, 302);
   assert.equal(callback.headers.get('location'), `${frontend}/integrations?provider=google&status=connected`);
-  assert.match(callback.headers.getSetCookie()[0] ?? '', /^cortex_google_oauth=;/);
+  assert.match(callback.headers.getSetCookie()[0] ?? '', /^ajna_google_oauth=;/);
 
   assert.equal(seen.length, 3);
   assert.equal(seen[0]!.path, '/api/integrations/google/connect');
@@ -154,7 +154,7 @@ test('integration proxy forwards JWT, strips x-user-* and auth cookies, and pres
 
   assert.equal(seen[2]!.path, '/api/integrations/google/callback');
   assert.equal(seen[2]!.search, '?state=abc&code=123');
-  assert.equal(seen[2]!.headers.get('cookie'), 'cortex_google_oauth=nonce123');
+  assert.equal(seen[2]!.headers.get('cookie'), 'ajna_google_oauth=nonce123');
 });
 
 test('integration proxy forwards relevance pending GET and POST routes with JWT, strips forged x-user-* headers, and preserves body', async (t) => {
