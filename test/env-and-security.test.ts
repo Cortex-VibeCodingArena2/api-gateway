@@ -165,3 +165,40 @@ test('requireAuth returns 401 with WWW-Authenticate on malformed/oversized JWTs 
   assert.equal(jwksUnavailable.status, 503);
   assert.deepEqual(await jwksUnavailable.json(), { error: 'auth_service_unavailable' });
 });
+
+test('gateway resolves client IP from x-forwarded-for only for TRUSTED_PROXIES and allows disabling auth rate limit', async (t) => {
+  const seenXff: Array<string | null> = [];
+  const authUrl = await listen(t, (req) => {
+    seenXff.push(req.headers.get('x-forwarded-for'));
+    return new Response('ok', { status: 200 });
+  });
+
+  const envTrusted = gatewayEnv.parse({
+    AUTH_SERVICE_URL: authUrl,
+    BETTER_AUTH_URL: issuer,
+    FRONTEND_URL: frontend,
+    TRUSTED_PROXIES: '127.0.0.0/8',
+    AUTH_RATE_LIMIT_ENABLED: 'false',
+  });
+  const url = await listen(t, createApp(envTrusted).fetch);
+
+  // Rightmost non-trusted IP in XFF wins (blocks client spoofing left-side entries).
+  const res1 = await fetch(`${url}/api/auth/ok`, {
+    headers: { 'x-forwarded-for': '198.51.100.10, 203.0.113.5, 127.0.0.2' },
+  });
+  assert.equal(res1.status, 200);
+  assert.equal(seenXff[0], '203.0.113.5');
+
+  // With AUTH_RATE_LIMIT_ENABLED=false, >120 requests are not blocked by local memory limiter.
+  for (let i = 0; i < 125; i++) {
+    const r = await fetch(`${url}/api/auth/ok`, { headers: { 'x-forwarded-for': '203.0.113.99' } });
+    assert.equal(r.status, 200);
+  }
+
+  assert.throws(() => gatewayEnv.parse({
+    AUTH_SERVICE_URL: authUrl,
+    BETTER_AUTH_URL: issuer,
+    FRONTEND_URL: frontend,
+    TRUSTED_PROXIES: 'not-an-ip',
+  }));
+});

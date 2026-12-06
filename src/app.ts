@@ -5,7 +5,7 @@ import { secureHeaders } from 'hono/secure-headers';
 import type { GatewayEnv } from './env.js';
 import type { IdentityEnv } from './middleware/auth-jwt.js';
 import { requireAuth } from './middleware/auth-jwt.js';
-import { authRateLimit, peerAddress } from './middleware/auth-rate-limit.js';
+import { authRateLimit, createPeerResolver } from './middleware/auth-rate-limit.js';
 import { createAuthProxy } from './routes/auth-proxy.js';
 import { createCoreProxy } from './routes/core-proxy.js';
 import { createIntegrationProxy } from './routes/integration-proxy.js';
@@ -22,6 +22,7 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     ? createCoreProxy(env.CORE_SERVICE_URL, publicOrigin)
     : null;
   const auth = requireAuth(serviceOrigin, env.BETTER_AUTH_URL, env.JWT_AUDIENCE);
+  const resolvePeer = createPeerResolver(env.TRUSTED_PROXIES);
 
   app.use(secureHeaders({
     contentSecurityPolicy: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] },
@@ -59,17 +60,22 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     return c.json({ status: 'not ready' }, 503);
   });
 
-  app.use('/api/auth/*', authRateLimit(), async (c, next) => {
-    const origin = c.req.header('origin');
-    if (c.req.method === 'POST' && origin !== undefined && !trustedOrigins.includes(origin)) {
-      return c.json({ error: 'untrusted_origin' }, 403);
-    }
-    return next();
-  }, bodyLimit({
-    maxSize: 64 * 1024,
-    onError: (c) => c.json({ error: 'request_too_large' }, 413),
-  }));
-  app.on(['GET', 'POST'], '/api/auth/*', (c) => authProxy(c.req.raw, peerAddress(c)));
+  const authMiddlewares = [
+    ...(env.AUTH_RATE_LIMIT_ENABLED ? [authRateLimit(resolvePeer)] : []),
+    async (c: Context<IdentityEnv>, next: () => Promise<void>) => {
+      const origin = c.req.header('origin');
+      if (c.req.method === 'POST' && origin !== undefined && !trustedOrigins.includes(origin)) {
+        return c.json({ error: 'untrusted_origin' }, 403);
+      }
+      return next();
+    },
+    bodyLimit({
+      maxSize: 64 * 1024,
+      onError: (c) => c.json({ error: 'request_too_large' }, 413),
+    }),
+  ];
+  app.use('/api/auth/*', ...authMiddlewares);
+  app.on(['GET', 'POST'], '/api/auth/*', (c) => authProxy(c.req.raw, resolvePeer(c)));
   app.get('/api/me', auth, (c) =>
     c.json({ id: c.get('identityHeaders').get('x-user-id') }),
   );
@@ -90,7 +96,7 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
     ? preferencesLimit : integrationLimit)(c, next));
   const forwardIntegration = (c: Context<IdentityEnv>) => {
     if (!integrationProxy) return c.json({ error: 'integration_service_unavailable' }, 503);
-    return integrationProxy(c.req.raw, peerAddress(c));
+    return integrationProxy(c.req.raw, resolvePeer(c));
   };
   app.on(['GET', 'POST'], '/api/integrations/*', forwardIntegration);
   app.put(preferencesPath, forwardIntegration);
@@ -112,7 +118,7 @@ export function createApp(env: GatewayEnv, isDraining = () => false) {
   app.use(PROCESS_UPLOAD_PATH, uploadLimit);
   const forwardCore = (c: Context<IdentityEnv>) => {
     if (!coreProxy) return c.json({ error: 'core_service_unavailable' }, 503);
-    return coreProxy(c.req.raw, peerAddress(c), c.get('identityHeaders'));
+    return coreProxy(c.req.raw, resolvePeer(c), c.get('identityHeaders'));
   };
   app.post('/chat', forwardCore);
   app.on(['GET', 'POST'], '/insights/*', forwardCore);
