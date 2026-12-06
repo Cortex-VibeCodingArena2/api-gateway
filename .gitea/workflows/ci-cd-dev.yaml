@@ -112,6 +112,12 @@ jobs:
           : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
           semver=$(scripts/ci/next-version.sh)
           doppler run -- bash scripts/ci/push-oci-image.sh "$CANDIDATE" "dev-${GITHUB_SHA::12}" develop "${semver}-dev.${GITHUB_SHA::7}"
+      - name: Update ArgoCD dev image tag in Anja
+        env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
+          doppler run -- bash scripts/ci/update-argocd-tag.sh dev "dev-${GITHUB_SHA::12}"
       - if: always()
         run: |
           if [ -n "${CANDIDATE:-}" ]; then

@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tempfile
@@ -459,3 +460,164 @@ class VerifyGiteaPrAndSigTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class UpdateArgocdTagTests(unittest.TestCase):
+    def test_tailscale_uses_direct_http_and_scopes_auth_to_anja(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "gitconfig"
+            config.write_text(
+                '[url "http://192.0.2.1/"]\n    insteadOf = http://100.64.0.5/\n',
+                encoding="utf-8",
+            )
+            git = Path(directory) / "git"
+            git.write_text(
+                """#!/usr/bin/env bash
+set -eu
+args=()
+while [[ "$1" != clone ]]; do args+=("$1"); shift; done
+url="${@: -2:1}"
+if "$REAL_GIT" config --get-regexp '^(url\\.|remote\\.origin\\.proxy$|http\\.proxy$)'; then exit 91; fi
+test "$("$REAL_GIT" "${args[@]}" config --get-urlmatch http.extraHeader "$url")" = 'Authorization: Basic eC1hY2Nlc3MtdG9rZW46dGVzdC10b2tlbg=='
+test "$("$REAL_GIT" "${args[@]}" config --get-urlmatch http.followRedirects "$url")" = false
+if "$REAL_GIT" "${args[@]}" config --get-urlmatch http.extraHeader "${url%/Anja.git}/other.git"; then exit 90; fi
+if [[ "$url" == http://* ]]; then
+    proxy=$("$REAL_GIT" "${args[@]}" config --get-urlmatch http.proxy "$url")
+    test -z "$proxy"
+fi
+printf '%s\\n' "$url"
+exit 42
+""",
+                encoding="utf-8",
+            )
+            git.chmod(0o755)
+            env = {
+                "PATH": f"{directory}:{os.environ.get('PATH', '/usr/bin:/bin')}",
+                "REAL_GIT": shutil.which("git"),
+                "GIT_CONFIG_GLOBAL": str(config),
+                "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": "remote.origin.proxy",
+                "GIT_CONFIG_VALUE_0": "http://192.0.2.1:3128",
+                "GIT_CONFIG_PARAMETERS": "'http.proxy'='http://192.0.2.1:3128'",
+                "GITEA_OWNER": "Codex-VibeCodingArena",
+                "GITEA_REPO_NAME": "api-gateway",
+                "GITEA_SERVER": "https://gitea.mac-ops.dev",
+                "ANJA_GIT_TOKEN": "test-token",
+            }
+            for ip, expected_server in (
+                ("", "https://gitea.mac-ops.dev"),
+                ("100.64.0.5", "http://100.64.0.5"),
+                ("100.64.0.5:3000", "http://100.64.0.5:3000"),
+                ("http://100.64.0.5:3000/", "http://100.64.0.5:3000"),
+                ("fd7a:115c:a1e0::5", "http://[fd7a:115c:a1e0::5]"),
+            ):
+                with self.subTest(ip=ip):
+                    result = subprocess.run(
+                        ["bash", str(CI_SCRIPTS / "update-argocd-tag.sh"), "dev", "dev-test"],
+                        cwd=directory, env={**env, "TAILSCALE_GITEA_IP": ip}, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode, 42, result.stderr)
+                    self.assertEqual(result.stdout.strip(), f"{expected_server}/Codex-VibeCodingArena/Anja.git")
+            for invalid_ip in ("not-an-ip", "http://192.0.2.1:3000", "http://100.64.0.5:99999"):
+                with self.subTest(invalid_ip=invalid_ip):
+                    result = subprocess.run(
+                        ["bash", str(CI_SCRIPTS / "update-argocd-tag.sh"), "dev", "dev-test"],
+                        cwd=directory, env={**env, "TAILSCALE_GITEA_IP": invalid_ip}, capture_output=True, text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 42)
+                    self.assertIn("TAILSCALE_GITEA_IP must be a Tailscale IP", result.stderr)
+
+    def test_updates_only_target_image_tag_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            bare = tmp / "Anja.git"
+            work = tmp / "work"
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "CI",
+                "GIT_AUTHOR_EMAIL": "ci@example.com",
+                "GIT_COMMITTER_NAME": "CI",
+                "GIT_COMMITTER_EMAIL": "ci@example.com",
+            }
+            subprocess.run(["git", "init", "--bare", "-q", str(bare)], check=True)
+            subprocess.run(["git", "clone", "-q", str(bare), str(work)], check=True)
+
+            def setup_branch(branch: str, rel: str, initial_tag: str):
+                subprocess.run(["git", "checkout", "-B", branch, "-q"], cwd=work, check=True)
+                target = work / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(
+                    f"apiVersion: kustomize.config.k8s.io/v1beta1\nkind: Kustomization\nimages:\n"
+                    f"  - name: gitea.mac-ops.dev/codex-vibecodingarena/api-gateway\n    newTag: {initial_tag}\n"
+                    f"  - name: gitea.mac-ops.dev/codex-vibecodingarena/core-service\n    newTag: untouched\n",
+                    encoding="utf-8",
+                )
+                subprocess.run(["git", "add", rel], cwd=work, env=git_env, check=True)
+                subprocess.run(["git", "commit", "-q", "-m", f"init {branch}"], cwd=work, env=git_env, check=True)
+                subprocess.run(["git", "push", "-q", "origin", branch], cwd=work, check=True)
+
+            setup_branch("develop", "deploy/overlays/dev/apps/kustomization.yaml", "develop")
+            setup_branch("main", "deploy/overlays/prod/apps/kustomization.yaml", "v0.1.0")
+
+            base_env = {
+                "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                "GITEA_OWNER": "Codex-VibeCodingArena",
+                "GITEA_REPO_NAME": "api-gateway",
+                "GITEA_OCI_REGISTRY_HOST": "gitea.mac-ops.dev",
+                "ANJA_REPO_URL": str(bare),
+            }
+            script = str(CI_SCRIPTS / "update-argocd-tag.sh")
+
+            # Simulate another CI job moving develop just before the first push.
+            subprocess.run(["git", "checkout", "-q", "develop"], cwd=work, check=True)
+            (work / "concurrent.txt").write_text("preserve me\n", encoding="utf-8")
+            subprocess.run(["git", "add", "concurrent.txt"], cwd=work, check=True)
+            subprocess.run(["git", "commit", "-qm", "concurrent change"], cwd=work, env=git_env, check=True)
+            git = tmp / "git"
+            git.write_text(
+                """#!/usr/bin/env bash
+set -eu
+if [[ "$1" == push || "$1" == fetch ]]; then
+    test "${@: -3:1}" = --
+    test "${@: -2:1}" = "$ANJA_REPO_URL"
+fi
+if [[ "$1" == push && ! -f "$OTHER_WORK/push-once" ]]; then
+    touch "$OTHER_WORK/push-once"
+    "$REAL_GIT" -C "$OTHER_WORK" push -q origin develop
+fi
+exec "$REAL_GIT" "$@"
+""",
+                encoding="utf-8",
+            )
+            git.chmod(0o755)
+            dev_env = {
+                **base_env,
+                "PATH": f"{tmp}:{base_env['PATH']}",
+                "OTHER_WORK": str(work),
+                "REAL_GIT": shutil.which("git"),
+            }
+            res_dev = subprocess.run(["bash", script, "dev", "dev-abc123456789"], env=dev_env, capture_output=True, text=True, check=False)
+            self.assertEqual(res_dev.returncode, 0, res_dev.stderr)
+            self.assertIn("Push rejected (attempt 1/5)", res_dev.stderr)
+            res_idem = subprocess.run(["bash", script, "dev", "dev-abc123456789"], env=base_env, capture_output=True, text=True, check=False)
+            self.assertEqual(res_idem.returncode, 0, res_idem.stderr)
+            self.assertIn("already up to date", res_idem.stdout)
+
+            res_prod = subprocess.run(["bash", script, "prod", "v0.1.1"], env=base_env, capture_output=True, text=True, check=False)
+            self.assertEqual(res_prod.returncode, 0, res_prod.stderr)
+
+            verify = tmp / "verify"
+            subprocess.run(["git", "clone", "-q", str(bare), str(verify)], check=True)
+            subprocess.run(["git", "checkout", "-q", "develop"], cwd=verify, check=True)
+            dev_txt = (verify / "deploy/overlays/dev/apps/kustomization.yaml").read_text(encoding="utf-8")
+            self.assertIn("newTag: dev-abc123456789", dev_txt)
+            self.assertIn("newTag: untouched", dev_txt)
+            self.assertEqual((verify / "concurrent.txt").read_text(encoding="utf-8"), "preserve me\n")
+
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=verify, check=True)
+            prod_txt = (verify / "deploy/overlays/prod/apps/kustomization.yaml").read_text(encoding="utf-8")
+            self.assertIn("newTag: v0.1.1", prod_txt)
+            self.assertIn("newTag: untouched", prod_txt)
+
+            bad = subprocess.run(["bash", script, "dev", "bad tag!"], env=base_env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(bad.returncode, 0)
