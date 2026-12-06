@@ -106,7 +106,7 @@ test('auth proxy strips hop-by-hop headers, filters response headers, and return
         headers: {
           connection: 'cookie, x-custom',
           cookie: 'should-strip=1',
-          'user-agent': 'cortex-test',
+          'user-agent': 'ajna-test',
         },
       },
       (response) => {
@@ -127,7 +127,7 @@ test('auth proxy strips hop-by-hop headers, filters response headers, and return
   assert.equal(res.headers['x-internal-secret'], undefined);
   assert.ok(seenHeaders);
   assert.equal(seenHeaders.get('cookie'), null);
-  assert.equal(seenHeaders.get('user-agent'), 'cortex-test');
+  assert.equal(seenHeaders.get('user-agent'), 'ajna-test');
 
   const deadEnv = gatewayEnv.parse({ AUTH_SERVICE_URL: 'http://127.0.0.1:1', BETTER_AUTH_URL: issuer, FRONTEND_URL: frontend });
   const deadUrl = await listen(t, createApp(deadEnv).fetch);

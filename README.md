@@ -1,6 +1,6 @@
 # api-gateway
 
-Seule porte d'entrée publique du système Cortex. La gateway vérifie le JWT (EdDSA, JWKS de l'authentication-service) et relaie les requêtes vers auth, integration-service et core-service ; elle n'a ni base de données ni logique métier.
+Seule porte d'entrée publique du système Ajna. La gateway vérifie le JWT (EdDSA, JWKS de l'authentication-service) et relaie les requêtes vers auth, integration-service et core-service ; elle n'a ni base de données ni logique métier.
 
 ## Lancer
 
