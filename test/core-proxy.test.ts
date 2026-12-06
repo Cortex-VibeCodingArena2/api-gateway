@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { test, type TestContext } from 'node:test';
 import { serve } from '@hono/node-server';
@@ -17,7 +18,7 @@ async function listen(t: TestContext, fetchHandler: Handler) {
   const server = serve({ fetch: fetchHandler, hostname: '127.0.0.1', port: 0 });
   t.after(() => {
     const closing = new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
-    server.closeAllConnections?.();
+    if (server instanceof Server) server.closeAllConnections();
     return closing;
   });
   await new Promise<void>((resolve, reject) => server.once('listening', resolve).once('error', reject));
