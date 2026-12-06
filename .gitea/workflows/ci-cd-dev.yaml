@@ -70,7 +70,7 @@ jobs:
         run: python3 -m unittest discover -s scripts/ci/tests
       - name: Build, test & audit api-gateway
         run: |
-          npm ci
+          npm exec --yes --package=npm@11.21.3 -- npm ci
           npm run build
           mkdir -p coverage
           node --import tsx --test --experimental-test-coverage \

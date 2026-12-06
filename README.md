@@ -4,8 +4,10 @@ Seule porte d'entrée publique du système Ajna. La gateway vérifie le JWT (EdD
 
 ## Lancer
 
+Utiliser Node.js 22 et le npm indiqué dans `package.json` pour appliquer le délai de sept jours à la résolution de nouvelles dépendances. `npm ci` installe les versions déjà verrouillées.
+
 ```bash
-npm ci
+npm exec --yes --package=npm@11.21.3 -- npm ci
 npm run dev      # http://localhost:8080
 npm test
 npm run typecheck
