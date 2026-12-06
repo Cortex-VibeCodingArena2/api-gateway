@@ -33,6 +33,7 @@ labels = {
     "BUILD_TRIVY": "Build et scan Trivy de l’image",
     "DOCKER_TRIVY": "Build et scan Trivy de l’image",
     "BUILD_SMOKE_ZAP": "Build, scan Trivy, smoke tests Bruno et OWASP ZAP",
+    "DEPLOY_DEV": "Mise à jour du tag de développement dans Anja",
     "BRUNO_ZAP": "Tests API Bruno et contrôle OWASP ZAP",
     "NIGHTLY_SMOKE_ZAP": "Smoke tests Bruno et OWASP ZAP nocturnes",
     "GITLEAKS": "Gitleaks · recherche de secrets",

@@ -112,17 +112,27 @@ jobs:
           : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
           semver=$(scripts/ci/next-version.sh)
           doppler run -- bash scripts/ci/push-oci-image.sh "$CANDIDATE" "dev-${GITHUB_SHA::12}" develop "${semver}-dev.${GITHUB_SHA::7}"
-      - name: Update ArgoCD dev image tag in Anja
-        env:
-          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
-        run: |
-          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
-          doppler run -- bash scripts/ci/update-argocd-tag.sh dev "dev-${GITHUB_SHA::12}"
       - if: always()
         run: |
           if [ -n "${CANDIDATE:-}" ]; then
             docker image rm -f "$CANDIDATE" >/dev/null 2>&1 || true
           fi
+
+  deploy-dev:
+    name: Update ArgoCD dev image tag in Anja
+    needs: [resolve-ci-registry, build-and-publish]
+    runs-on: ubuntu-arm64
+    container:
+      image: ${{ needs.resolve-ci-registry.outputs.host }}/ci/runner-ci:${{ needs.resolve-ci-registry.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - env:
+          DOPPLER_TOKEN: "${{ secrets.DOPPLER_CI_SERVICE_TOKEN || secrets['DOPPLER_CI_SERVICE-TOKEN'] }}"
+        run: |
+          : "${DOPPLER_TOKEN:?Set DOPPLER_CI_SERVICE_TOKEN in Gitea secrets}"
+          doppler run -- bash scripts/ci/update-argocd-tag.sh dev "dev-${GITHUB_SHA::12}"
 
   api-smoke-bruno-and-zap:
     name: Bruno Smoke & OWASP ZAP DAST (non-blocking)
@@ -357,7 +367,7 @@ jobs:
     name: Notify Discord
     if: always()
     continue-on-error: true
-    needs: [resolve-ci-registry, quick-checks, build-and-publish, api-smoke-bruno-and-zap, gitleaks, semgrep, trivy-fs, hadolint, checkov, sonarqube]
+    needs: [resolve-ci-registry, quick-checks, build-and-publish, deploy-dev, api-smoke-bruno-and-zap, gitleaks, semgrep, trivy-fs, hadolint, checkov, sonarqube]
     runs-on: ubuntu-arm64
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -369,6 +379,7 @@ jobs:
           CI_ADVISORY_SCANS: "true"
           CI_CHECK_QUICK_CHECKS: "${{ needs.quick-checks.result }}"
           CI_CHECK_BUILD_PUBLISH: "${{ needs.build-and-publish.result }}"
+          CI_CHECK_DEPLOY_DEV: "${{ needs.deploy-dev.result }}"
           CI_CHECK_BRUNO_ZAP: "${{ needs.api-smoke-bruno-and-zap.result != 'success' && needs.api-smoke-bruno-and-zap.result || needs.api-smoke-bruno-and-zap.outputs.status || needs.api-smoke-bruno-and-zap.result }}"
           CI_CHECK_GITLEAKS: "${{ needs.gitleaks.result != 'success' && needs.gitleaks.result || needs.gitleaks.outputs.status || needs.gitleaks.result }}"
           CI_CHECK_SEMGREP: "${{ needs.semgrep.result != 'success' && needs.semgrep.result || needs.semgrep.outputs.status || needs.semgrep.result }}"

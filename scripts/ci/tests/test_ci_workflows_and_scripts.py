@@ -53,6 +53,21 @@ class CiIntegrityTests(unittest.TestCase):
                         self.assertEqual(res.returncode, 0, f"{path.name}:{job_id}: {res.stderr}")
 
     @unittest.skipIf(yaml is None, "PyYAML not installed")
+    def test_dev_deployment_is_blocking_but_does_not_gate_smoke_tests(self):
+        workflow = REPO_ROOT / ".gitea" / "workflows" / "ci-cd-dev.yaml"
+        jobs = yaml.safe_load(workflow.read_text(encoding="utf-8"))["jobs"]
+        deploy = jobs["deploy-dev"]
+        self.assertIn("build-and-publish", deploy["needs"])
+        self.assertFalse(deploy.get("continue-on-error", False))
+        self.assertIn("update-argocd-tag.sh dev", deploy["steps"][-1]["run"])
+        smoke_dependencies = jobs["api-smoke-bruno-and-zap"]["needs"]
+        self.assertIn("build-and-publish", smoke_dependencies)
+        self.assertNotIn("deploy-dev", smoke_dependencies)
+        notification = jobs["notify-discord"]
+        self.assertIn("deploy-dev", notification["needs"])
+        self.assertEqual(notification["steps"][-1]["env"]["CI_CHECK_DEPLOY_DEV"], "${{ needs.deploy-dev.result }}")
+
+    @unittest.skipIf(yaml is None, "PyYAML not installed")
     def test_notifications_use_final_job_status_and_preserve_advisory_failures(self):
         workflows = REPO_ROOT / ".gitea" / "workflows"
         dev = (workflows / "ci-cd-dev.yaml").read_text(encoding="utf-8")
